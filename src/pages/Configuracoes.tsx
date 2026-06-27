@@ -1,12 +1,10 @@
 import { useState } from 'react';
-import { Palette, Settings2, ArrowLeft, Check, Printer, Crown } from 'lucide-react';
+import { Palette, Settings2, ArrowLeft, Check, Printer } from 'lucide-react';
 import { Switch } from '@/components/ui/switch';
 import { Link } from 'react-router-dom';
 import { themes, getStoredThemeId, applyTheme } from '@/lib/themes';
 import { isSoundEnabled, setSoundEnabled } from '@/lib/sounds';
 import { getSystemName, setSystemName, isAutoPrintEnabled, setAutoPrintEnabled, isBackupOnCloseEnabled, setBackupOnCloseEnabled } from '@/lib/store';
-import { getCurrentPlan, getPlanInfo } from '@/lib/plans';
-
 export default function ConfiguracoesPage() {
   const [activeTheme, setActiveTheme] = useState(getStoredThemeId());
   const [soundOn, setSoundOn] = useState(isSoundEnabled());
@@ -110,19 +108,6 @@ export default function ConfiguracoesPage() {
         </div>
       </div>
 
-      {/* Planos */}
-      <Link to="/planos" className="card-pdv p-5 flex items-center justify-between hover:bg-muted/50 transition-colors">
-        <div className="flex items-center gap-3">
-          <Crown className="w-5 h-5 text-primary" />
-          <div>
-            <p className="font-semibold">Meu Plano</p>
-            <p className="text-sm text-muted-foreground">
-              Plano atual: {getPlanInfo(getCurrentPlan()).badge} {getPlanInfo(getCurrentPlan()).name}
-            </p>
-          </div>
-        </div>
-        <ArrowLeft className="w-4 h-4 rotate-180 text-muted-foreground" />
-      </Link>
       {/* Temas */}
       <div className="card-pdv p-5 space-y-4">
         <div className="flex items-center gap-2">
