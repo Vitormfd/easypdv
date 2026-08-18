@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import { Search, Plus, Minus, Trash2, ShoppingCart, DollarSign, Smartphone, CreditCard, BookOpen, Check, Wallet, AlertTriangle, Printer, PlusCircle, Percent } from 'lucide-react';
-import type { CartItem, PaymentMethod, PaymentEntry, Customer, ProductUnit } from '@/types/pdv';
+import type { CartItem, PaymentMethod, PaymentEntry, Customer, Product, ProductUnit } from '@/types/pdv';
 import { getProducts, saveSale, getCustomers, getCustomerDebt, getOpenCashRegister, saveProduct, isAutoPrintEnabled, setAutoPrintEnabled as persistAutoPrintEnabled } from '@/lib/store';
 import { formatCurrency, paymentMethodLabels } from '@/lib/format';
 import { playSaleSound, playBeepSound } from '@/lib/sounds';
@@ -105,8 +105,8 @@ export default function PDVPage() {
   const cashTenderedNum = parseFloat(cashTendered) || 0;
   const cashChange = cashPayment ? Math.max(0, cashTenderedNum - cashPayment.amount) : 0;
 
-  const addToCartWithQty = useCallback((productId: string, overrideWeight?: number) => {
-    const product = products.find(p => p.id === productId);
+  const addToCartWithQty = useCallback((productId: string, overrideWeight?: number, extra?: { product?: Product; skipSearchFocus?: boolean }) => {
+    const product = extra?.product ?? products.find(p => p.id === productId) ?? getProducts().find(p => p.id === productId);
     if (!product) return;
     if (product.isActive === false) {
       toast.error('Produto inativo. Reative no estoque para vender.');
@@ -165,7 +165,10 @@ export default function PDVPage() {
     setNextWeight(0);
     setWeightMode(false);
     setWeightBuffer('');
-    searchRef.current?.focus();
+    if (!extra?.skipSearchFocus) {
+      searchRef.current?.focus();
+      searchRef.current?.select();
+    }
   }, [products, nextQuantity, nextWeight]);
 
   const addToCart = useCallback((productId: string) => {
@@ -446,9 +449,17 @@ export default function PDVPage() {
       minStock: 5,
     });
     setProductsData(getProducts());
-    toast.success('Produto cadastrado!');
+    toast.success('Produto cadastrado e adicionado ao carrinho!');
     setShowQuickRegister(false);
-    addToCartWithQty(product.id);
+    setQuickForm({ name: '', price: 0, barcode: '', unit: 'un' });
+    addToCartWithQty(product.id, undefined, { product, skipSearchFocus: true });
+
+    if (product.unit === 'kg') return;
+
+    setTimeout(() => {
+      searchRef.current?.focus();
+      searchRef.current?.select();
+    }, 0);
   };
 
   if (saleComplete && lastSale) {
@@ -941,11 +952,26 @@ export default function PDVPage() {
             <div className="space-y-3">
               <div>
                 <label className="text-sm font-medium mb-1 block">Nome do Produto *</label>
-                <input className="input-pdv" value={quickForm.name} onChange={e => setQuickForm(f => ({ ...f, name: e.target.value }))} placeholder="Ex: Arroz 5kg" autoFocus />
+                <input
+                  className="input-pdv"
+                  value={quickForm.name}
+                  onChange={e => setQuickForm(f => ({ ...f, name: e.target.value }))}
+                  onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); handleQuickRegister(); } }}
+                  placeholder="Ex: Arroz 5kg"
+                  autoFocus
+                />
               </div>
               <div>
                 <label className="text-sm font-medium mb-1 block">Preço (R$) *</label>
-                <input className="input-pdv" type="number" step="0.01" min="0" value={quickForm.price || ''} onChange={e => setQuickForm(f => ({ ...f, price: parseFloat(e.target.value) || 0 }))} />
+                <input
+                  className="input-pdv"
+                  type="number"
+                  step="0.01"
+                  min="0"
+                  value={quickForm.price || ''}
+                  onChange={e => setQuickForm(f => ({ ...f, price: parseFloat(e.target.value) || 0 }))}
+                  onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); handleQuickRegister(); } }}
+                />
               </div>
               <div>
                 <label className="text-sm font-medium mb-1 block">Tipo de venda</label>
