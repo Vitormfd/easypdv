@@ -37,6 +37,7 @@ export default function ClientesPage() {
   const [collectionExpanded, setCollectionExpanded] = useState(false);
   const [hideValues, setHideValues] = useState(getInitialHideValues);
   const [hideCardValues, setHideCardValues] = useState(getInitialHideCardValues);
+  const [showPayFullConfirm, setShowPayFullConfirm] = useState(false);
   const mask = (val: string) => hideValues ? '••••' : val;
   const maskCard = (val: string) => hideCardValues ? '••••' : val;
 
@@ -137,6 +138,7 @@ export default function ClientesPage() {
     saveDebtPayment({ customerId: selectedCustomer.id, amount: debt, paymentMethod: debtPaymentMethod });
     toast.success(`Dívida de ${formatCurrency(debt)} quitada (${paymentMethodLabels[debtPaymentMethod]})!`);
     setPaymentAmount(0);
+    setShowPayFullConfirm(false);
     reload();
   };
 
@@ -562,7 +564,7 @@ export default function ClientesPage() {
 
       {/* Customer detail modal */}
       {selectedCustomer && (
-        <div className="fixed inset-0 bg-foreground/30 z-50 flex items-center justify-center p-4 animate-fade-in" onClick={() => setSelectedCustomer(null)}>
+        <div className="fixed inset-0 bg-foreground/30 z-50 flex items-center justify-center p-4 animate-fade-in" onClick={() => { setShowPayFullConfirm(false); setSelectedCustomer(null); }}>
           <div className="card-pdv p-6 w-full max-w-lg space-y-4 animate-fade-in-up max-h-[85vh] overflow-y-auto" onClick={e => e.stopPropagation()}>
             <div className="flex items-center justify-between">
               <div>
@@ -591,7 +593,7 @@ export default function ClientesPage() {
                   title={selectedCustomer.status === 'blocked' ? 'Desbloquear' : 'Bloquear'}>
                   {selectedCustomer.status === 'blocked' ? <CheckCircle className="w-4 h-4" /> : <Ban className="w-4 h-4" />}
                 </button>
-                <button onClick={() => setSelectedCustomer(null)} className="w-8 h-8 rounded-lg flex items-center justify-center hover:bg-muted">
+                <button onClick={() => { setShowPayFullConfirm(false); setSelectedCustomer(null); }} className="w-8 h-8 rounded-lg flex items-center justify-center hover:bg-muted">
                   <X className="w-4 h-4" />
                 </button>
               </div>
@@ -729,7 +731,7 @@ export default function ClientesPage() {
                   <input className="input-pdv flex-1" type="number" step="0.01" min="0"
                     value={paymentAmount || ''} onChange={e => setPaymentAmount(parseFloat(e.target.value) || 0)} placeholder="Valor pago" />
                   <button onClick={handlePayment} disabled={paymentAmount <= 0} className="btn-pdv-primary !px-4">Parcial</button>
-                  <button onClick={handlePayFull} className="px-4 py-2 rounded-lg bg-success text-success-foreground font-medium hover:bg-success/90 transition-all active:scale-95">Quitar Tudo</button>
+                  <button onClick={() => setShowPayFullConfirm(true)} className="px-4 py-2 rounded-lg bg-success text-success-foreground font-medium hover:bg-success/90 transition-all active:scale-95">Quitar Tudo</button>
                 </div>
                 <button onClick={() => handleOpenWhatsApp(selectedCustomer)}
                   className="w-full flex items-center justify-center gap-2 px-4 py-3 rounded-lg bg-success/10 text-success font-medium hover:bg-success/20 transition-all active:scale-[0.97]">
@@ -780,6 +782,52 @@ export default function ClientesPage() {
                   ))
                 )}
               </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {showPayFullConfirm && selectedCustomer && (
+        <div className="fixed inset-0 bg-black/50 z-[70] flex items-center justify-center p-4 animate-fade-in" onClick={() => setShowPayFullConfirm(false)}>
+          <div className="card-pdv p-6 w-full max-w-md space-y-4 animate-fade-in-up" onClick={e => e.stopPropagation()}>
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-lg bg-warning/15 flex items-center justify-center flex-shrink-0">
+                <AlertTriangle className="w-5 h-5 text-warning" />
+              </div>
+              <div>
+                <h3 className="text-lg font-bold">Quitar TODO o débito?</h3>
+                <p className="text-sm text-muted-foreground mt-1">
+                  Tem certeza que deseja quitar <strong className="text-foreground uppercase">TODO</strong> o débito de{' '}
+                  <strong className="text-foreground">{selectedCustomer.name}</strong>?
+                </p>
+              </div>
+            </div>
+            <div className="p-3 rounded-lg bg-muted/50 text-sm">
+              <div className="flex justify-between">
+                <span className="text-muted-foreground">Valor total a quitar</span>
+                <span className="font-bold tabular-nums">{formatCurrency(getCustomerDebt(selectedCustomer.id))}</span>
+              </div>
+              <div className="flex justify-between mt-1">
+                <span className="text-muted-foreground">Forma de pagamento</span>
+                <span className="font-medium">{paymentMethodLabels[debtPaymentMethod]}</span>
+              </div>
+            </div>
+            <p className="text-xs text-muted-foreground">
+              Essa ação registra o pagamento de <strong className="text-foreground">todo</strong> o saldo em aberto. Não dá para desfazer pelo mesmo botão.
+            </p>
+            <div className="flex gap-2">
+              <button
+                onClick={() => setShowPayFullConfirm(false)}
+                className="flex-1 px-4 py-3 rounded-xl border border-border font-medium text-sm hover:bg-muted transition-all"
+              >
+                Cancelar
+              </button>
+              <button
+                onClick={handlePayFull}
+                className="flex-1 px-4 py-3 rounded-xl bg-success text-success-foreground font-bold text-sm hover:bg-success/90 transition-all active:scale-[0.98]"
+              >
+                Sim, quitar TODO o débito
+              </button>
             </div>
           </div>
         </div>
