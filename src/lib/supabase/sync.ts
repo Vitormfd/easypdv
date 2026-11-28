@@ -10,7 +10,7 @@
  */
 
 import { getCurrentUserId, isSupabaseEnabled } from './client'
-import { storage } from '../persist'
+import { getStorageOwner, setStorageOwner, storage } from '../persist'
 import {
   getProductsFromSupabase,
   saveProductToSupabase,
@@ -58,6 +58,11 @@ import {
 // Flag para controlar sincronização
 let isSyncing = false
 let lastSyncTime = 0
+/** Conta da última sincronização completa (produtos, clientes...). */
+let lastFullSyncOwner: string | null = null
+/** Conta do sync em andamento; dados baixados para outra conta são descartados. */
+let syncOwner: string | null = null
+let rerunRequested = false
 let syncInitialized = false
 let syncIntervalId: ReturnType<typeof setInterval> | null = null
 let onlineHandlerRegistered = false
@@ -113,6 +118,9 @@ function notifyDataUpdated(key: string) {
 }
 
 function syncLocalSnapshot(key: string, data: unknown, options?: { preventShrink?: boolean }) {
+  // A conta mudou durante o sync: estes dados são da conta anterior.
+  if (syncOwner && getStorageOwner() !== syncOwner) return
+
   const next = JSON.stringify(data)
   const current = storage.getItem(key)
 
@@ -209,22 +217,37 @@ function syncCashRegistersSnapshot(supabaseRegisters: unknown) {
  * Sincronizar dados com Supabase (background)
  * Chamado periodicamente
  */
-export async function syncWithSupabase() {
-  if (!isSupabaseEnabled() || isSyncing) return
+export async function syncWithSupabase(options?: { force?: boolean }) {
+  if (!isSupabaseEnabled()) return
+  if (isSyncing) {
+    // Um sync já está rodando (talvez de outra conta): roda de novo ao terminar.
+    if (options?.force) rerunRequested = true
+    return
+  }
 
   // Evita sobrescrever cache local com listas vazias antes do login.
   const userId = await getCurrentUserId()
   if (!userId) return
 
+  // Garante que os dados locais em uso são desta conta antes de gravar qualquer coisa.
+  await setStorageOwner(userId)
+  const fullSync = !!options?.force || lastFullSyncOwner !== userId
+
   const now = Date.now()
-  if (now - lastSyncTime < SYNC_INTERVAL) return
+  if (!fullSync && now - lastSyncTime < SYNC_INTERVAL) return
 
   isSyncing = true
+  syncOwner = userId
   lastSyncTime = now
 
   try {
     slowSyncCycle = (slowSyncCycle + 1) % SLOW_SYNC_EVERY
-    const isSlowCycle = slowSyncCycle === 0
+    // Na primeira sincronização (e ao trocar de conta) baixa tudo, inclusive produtos e clientes.
+    const isSlowCycle = fullSync || slowSyncCycle === 0
+    if (isSlowCycle) {
+      lastFullSyncOwner = userId
+      slowSyncCycle = 0
+    }
 
     // Dados dinâmicos: sincronizados em todo ciclo (30s)
     const fastSyncs = [
@@ -246,6 +269,11 @@ export async function syncWithSupabase() {
     console.error('Erro na sincronização com Supabase:', error)
   } finally {
     isSyncing = false
+    syncOwner = null
+    if (rerunRequested) {
+      rerunRequested = false
+      void syncWithSupabase({ force: true })
+    }
   }
 }
 

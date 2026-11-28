@@ -1,5 +1,5 @@
 import { supabase } from '../client'
-import type { User } from '@supabase/supabase-js'
+import { isAuthRetryableFetchError, type User } from '@supabase/supabase-js'
 
 export interface AuthUser {
   id: string
@@ -92,21 +92,59 @@ export async function signOut(): Promise<void> {
   }
 }
 
+function toAuthUser(user: Pick<User, 'id' | 'email' | 'user_metadata'>): AuthUser {
+  return {
+    id: user.id,
+    email: user.email || '',
+    name: user.user_metadata?.name || user.email || 'Usuário',
+  }
+}
+
+function isOfflineError(error: unknown): boolean {
+  return isAuthRetryableFetchError(error) || (typeof navigator !== 'undefined' && navigator.onLine === false)
+}
+
 /**
- * Get current authenticated user
+ * Usuário da sessão salva neste aparelho, sem consultar o servidor.
+ * O Supabase guarda a sessão em `sb-<projeto>-auth-token`. Sem internet, um
+ * token expirado não pode ser renovado e `getSession()` volta vazio, mas a
+ * loja precisa continuar vendendo.
+ */
+export function getStoredSessionUser(): AuthUser | null {
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i)
+      if (!key || !/^sb-.+-auth-token$/.test(key)) continue
+      const parsed = JSON.parse(localStorage.getItem(key) || 'null')
+      const user = parsed?.user ?? parsed?.currentSession?.user
+      if (user?.id) return toAuthUser(user)
+    }
+  } catch {
+    // sessão ilegível: trata como deslogado
+  }
+  return null
+}
+
+/**
+ * Get current authenticated user.
+ * Com internet, confirma a sessão no servidor. Sem internet, usa a sessão
+ * salva no aparelho para o sistema abrir e continuar vendendo.
  */
 export async function getCurrentUser(): Promise<AuthUser | null> {
   try {
-    const { data: { user }, error } = await supabase.auth.getUser()
+    const { data: { session }, error: sessionError } = await supabase.auth.getSession()
+    const localUser = session?.user ? toAuthUser(session.user) : null
 
-    if (error || !user) return null
-
-    return {
-      id: user.id,
-      email: user.email || '',
-      name: user.user_metadata?.name || user.email || 'Usuário',
+    if (!localUser) {
+      return sessionError && isOfflineError(sessionError) ? getStoredSessionUser() : null
     }
+
+    const { data: { user }, error } = await supabase.auth.getUser()
+    if (user) return toAuthUser(user)
+    if (error && isOfflineError(error)) return localUser
+    return null
   } catch (error) {
+    if (isOfflineError(error)) return getStoredSessionUser()
     console.error('[Auth] Get current user error:', error)
     return null
   }

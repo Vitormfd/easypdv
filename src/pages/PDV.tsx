@@ -1,10 +1,11 @@
 import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import { Search, Plus, Minus, Trash2, ShoppingCart, DollarSign, Smartphone, CreditCard, BookOpen, Check, Wallet, AlertTriangle, Printer, PlusCircle, Percent } from 'lucide-react';
 import type { CartItem, PaymentMethod, PaymentEntry, Customer, Product, ProductUnit } from '@/types/pdv';
-import { getProducts, saveSale, getCustomers, getCustomerDebt, getOpenCashRegister, saveProduct, isAutoPrintEnabled, setAutoPrintEnabled as persistAutoPrintEnabled } from '@/lib/store';
+import { getProducts, saveSale, getCustomers, getCustomerDebt, getOpenCashRegister, saveProduct, isAutoPrintEnabled, setAutoPrintEnabled as persistAutoPrintEnabled, findProductConflict, generateProductCode } from '@/lib/store';
 import { formatCurrency, paymentMethodLabels } from '@/lib/format';
 import { playSaleSound, playBeepSound } from '@/lib/sounds';
 import { validateFiadoSale } from '@/lib/credit';
+import { fitPaymentsToTotal, sumPayments } from '@/lib/payments';
 import { toast } from 'sonner';
 import SalesHistory from '@/components/pdv/SalesHistory';
 import CashRegisterBar from '@/components/pdv/CashRegisterBar';
@@ -104,6 +105,19 @@ export default function PDVPage() {
   const cashPayment = payments.find(p => p.method === 'dinheiro');
   const cashTenderedNum = parseFloat(cashTendered) || 0;
   const cashChange = cashPayment ? Math.max(0, cashTenderedNum - cashPayment.amount) : 0;
+
+  // Se o total diminuir depois de escolher o pagamento (item removido, desconto),
+  // ajusta os pagamentos para não registrar mais do que o valor da venda.
+  useEffect(() => {
+    const fitted = fitPaymentsToTotal(payments, total);
+    if (fitted === payments) return;
+    setPayments(fitted);
+    if (!fitted.some(p => p.method === 'fiado') && payments.some(p => p.method === 'fiado')) {
+      setShowCustomerSelect(false);
+      setSelectedCustomer(null);
+    }
+    toast.info('Pagamento ajustado ao novo total da venda');
+  }, [total, payments]);
 
   const addToCartWithQty = useCallback((productId: string, overrideWeight?: number, extra?: { product?: Product; skipSearchFocus?: boolean }) => {
     const product = extra?.product ?? products.find(p => p.id === productId) ?? getProducts().find(p => p.id === productId);
@@ -228,6 +242,10 @@ export default function PDVPage() {
 
   const finalizeSale = () => {
     if (cart.length === 0 || remaining > 0.01) return;
+    if (sumPayments(payments) - total > 0.01) {
+      toast.error('O valor pago está maior que o total da venda. Confira os pagamentos.');
+      return;
+    }
 
     const currentProducts = getProducts();
     const hasInactiveInCart = cart.some(item => {
@@ -451,13 +469,22 @@ export default function PDVPage() {
       toast.error('Preencha nome e preço');
       return;
     }
+    const barcode = quickForm.barcode.trim();
+    const code = barcode || generateProductCode();
+    const conflict = findProductConflict({ code, barcode });
+    if (conflict) {
+      toast.error(`${conflict}. Procure o produto pela busca.`);
+      return;
+    }
+    // Estoque começa em 0: o produto ainda não teve entrada de mercadoria.
+    // Ele aparece como estoque baixo até alguém lançar a entrada.
     const product = saveProduct({
       name: quickForm.name,
-      code: quickForm.barcode || Date.now().toString().slice(-6),
-      barcode: quickForm.barcode || undefined,
+      code,
+      barcode: barcode || undefined,
       price: quickForm.price,
       cost: 0,
-      stock: 100,
+      stock: 0,
       unit: quickForm.unit,
       minStock: 5,
     });

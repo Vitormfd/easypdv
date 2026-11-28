@@ -2,7 +2,7 @@ import type { Product, Sale, Customer, DebtPayment, StockEntry, SaleAdjustment, 
 import { clearPendingSaleDeletion, initializeSync, markSalePendingDeletion, repairLocalSalesMissingItems } from './supabase/sync';
 import { saveProductToSupabase, updateProductInSupabase, deleteProductFromSupabase } from './supabase/services/products';
 import { saveSaleToSupabase, deleteSaleFromSupabase } from './supabase/services/sales';
-import { saveCustomerToSupabase } from './supabase/services/customers';
+import { saveCustomerToSupabase, updateCustomerInSupabase } from './supabase/services/customers';
 import { saveDebtPaymentToSupabase, deleteDebtPaymentFromSupabase } from './supabase/services/debt-payments';
 import { saveStockEntryToSupabase } from './supabase/services/stock';
 import { saveSaleAdjustmentToSupabase } from './supabase/services/sale-adjustments';
@@ -96,6 +96,39 @@ export function saveProduct(p: Omit<Product, 'id' | 'createdAt'>): Product {
   saveProductToSupabase(product).catch(err => console.error('[Sync] saveProduct:', err));
   return product;
 }
+/**
+ * Procura outro produto com o mesmo código ou código de barras.
+ * Retorna a mensagem de erro para mostrar ao usuário, ou null se não houver conflito.
+ */
+export function findProductConflict(
+  fields: { code?: string; barcode?: string },
+  excludeId?: string,
+  products: Product[] = getProducts()
+): string | null {
+  const code = fields.code?.trim().toLowerCase();
+  const barcode = fields.barcode?.trim();
+  for (const p of products) {
+    if (p.id === excludeId) continue;
+    if (code && p.code?.trim().toLowerCase() === code) {
+      return `O código "${fields.code?.trim()}" já é usado por "${p.name}"`;
+    }
+    if (barcode && p.barcode?.trim() === barcode) {
+      return `O código de barras ${barcode} já é usado por "${p.name}"`;
+    }
+  }
+  return null;
+}
+
+/** Gera um código numérico de 6 dígitos que ainda não está em uso. */
+export function generateProductCode(products: Product[] = getProducts()): string {
+  const used = new Set(products.map(p => p.code?.trim()));
+  for (let attempt = 0; attempt < 50; attempt++) {
+    const code = String(Math.floor(100000 + Math.random() * 900000));
+    if (!used.has(code)) return code;
+  }
+  return Date.now().toString();
+}
+
 export function updateProduct(id: string, updates: Partial<Product>) {
   const products = getProducts().map(p => {
     if (p.id !== id) return p;
@@ -238,6 +271,8 @@ export function saveCustomer(c: Omit<Customer, 'id' | 'createdAt'>): Customer {
 export function updateCustomer(id: string, updates: Partial<Customer>) {
   const customers = getCustomers().map(c => c.id === id ? { ...c, ...updates } : c);
   set('pdv_customers', customers);
+  emitDataUpdated('pdv_customers');
+  updateCustomerInSupabase(id, updates).catch(err => console.error('[Sync] updateCustomer:', err));
 }
 
 // ---- Pagamentos de dívida ----

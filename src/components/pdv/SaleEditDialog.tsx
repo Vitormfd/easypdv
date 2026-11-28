@@ -1,9 +1,10 @@
-import { useState, useMemo } from 'react';
+import { useState, useMemo, useEffect } from 'react';
 import { X, Plus, Minus, Trash2, Search, AlertTriangle, History } from 'lucide-react';
 import type { Sale, PaymentEntry, PaymentMethod } from '@/types/pdv';
 import { getProducts, saveSaleAdjustment, getAdjustmentsForSale, getLatestSaleItems } from '@/lib/store';
 import { formatCurrency, paymentMethodLabels, formatDateTime } from '@/lib/format';
 import { toast } from 'sonner';
+import { fitPaymentsToTotal, sumPayments } from '@/lib/payments';
 
 interface Props {
   sale: Sale;
@@ -52,21 +53,58 @@ export default function SaleEditDialog({ sale, onClose, onSaved }: Props) {
     latestAdjustment.payments.length > 0 &&
     Math.abs(latestAdjustment.payments.reduce((acc, p) => acc + p.amount, 0) - latestAdjustment.newTotal) < 0.01;
   const effectivePayments = hasFullAdjustedPayments ? latestAdjustment!.payments : basePayments;
-  const currentPrimaryPaymentMethod = effectivePayments.reduce((a, b) => a.amount >= b.amount ? a : b).method;
-  const [selectedPaymentMethod, setSelectedPaymentMethod] = useState<PaymentMethod>(
-    currentPrimaryPaymentMethod
-  );
+  // Mantém cada forma de pagamento com seu valor (antes, tudo virava uma forma só).
+  const [payments, setPayments] = useState<PaymentEntry[]>(() => effectivePayments.map(p => ({ ...p })));
+  const paidTotal = sumPayments(payments);
+  const remaining = +(newTotal - paidTotal).toFixed(2);
+
+  // Se o novo total ficar menor que o pago, retira o excesso da última forma adicionada.
+  useEffect(() => {
+    const fitted = fitPaymentsToTotal(payments, newTotal);
+    if (fitted !== payments) setPayments(fitted);
+  }, [newTotal, payments]);
+
+  const paymentsChanged = useMemo(() => {
+    const normalize = (list: PaymentEntry[]) =>
+      list
+        .filter(p => p.amount > 0)
+        .map(p => `${p.method}:${p.amount.toFixed(2)}`)
+        .sort()
+        .join('|');
+    return normalize(payments) !== normalize(effectivePayments);
+  }, [payments, effectivePayments]);
 
   const hasChanges = useMemo(() => {
-    const paymentChanged = selectedPaymentMethod !== currentPrimaryPaymentMethod;
     if (items.length !== currentItems.length) return true;
     const itemsChanged = items.some(item => {
       const orig = currentItems.find(i => i.productId === item.productId);
       return !orig || orig.quantity !== item.quantity;
     });
 
-    return itemsChanged || paymentChanged;
-  }, [items, currentItems, selectedPaymentMethod, currentPrimaryPaymentMethod]);
+    return itemsChanged || paymentsChanged;
+  }, [items, currentItems, paymentsChanged]);
+
+  /** Coloca o valor que falta na forma escolhida. */
+  const addRemainingTo = (method: PaymentMethod) => {
+    if (remaining <= 0) return;
+    setPayments(prev => {
+      const existing = prev.find(p => p.method === method);
+      if (existing) {
+        return prev.map(p => p.method === method ? { ...p, amount: +(p.amount + remaining).toFixed(2) } : p);
+      }
+      return [...prev, { method, amount: remaining }];
+    });
+  };
+
+  const updatePaymentAmount = (method: PaymentMethod, amount: number) => {
+    const others = sumPayments(payments.filter(p => p.method !== method));
+    const clamped = Math.min(Math.max(0, amount), Math.max(0, +(newTotal - others).toFixed(2)));
+    setPayments(prev => prev.map(p => p.method === method ? { ...p, amount: +clamped.toFixed(2) } : p));
+  };
+
+  const removePayment = (method: PaymentMethod) => {
+    setPayments(prev => prev.filter(p => p.method !== method));
+  };
 
   const updateQty = (productId: string, qty: number) => {
     if (qty <= 0) {
@@ -107,21 +145,31 @@ export default function SaleEditDialog({ sale, onClose, onSaved }: Props) {
       return;
     }
 
-    // Novo formato: grava o pagamento efetivo da venda após o ajuste.
-    const payments: PaymentEntry[] = [{ method: selectedPaymentMethod, amount: newTotal }];
+    if (Math.abs(remaining) > 0.01) {
+      toast.error(remaining > 0
+        ? `Falta distribuir ${formatCurrency(remaining)} entre as formas de pagamento`
+        : 'O valor pago está maior que o novo total');
+      return;
+    }
+    const finalPayments = payments.filter(p => p.amount > 0);
+    if (finalPayments.some(p => p.method === 'fiado') && !sale.customerId) {
+      toast.error('Esta venda não tem cliente, então não pode ter parte em fiado');
+      return;
+    }
 
+    // Novo formato: grava o pagamento efetivo da venda após o ajuste.
     saveSaleAdjustment({
       saleId: sale.id,
       items,
       previousTotal: originalTotal,
       newTotal,
       difference,
-      payments,
+      payments: finalPayments,
       reason: difference > 0
         ? 'Itens adicionados/ajustados'
         : difference < 0
           ? 'Itens removidos/ajustados'
-          : selectedPaymentMethod !== currentPrimaryPaymentMethod
+          : paymentsChanged
             ? 'Forma de pagamento alterada'
             : 'Quantidades ajustadas',
     });
@@ -272,33 +320,61 @@ export default function SaleEditDialog({ sale, onClose, onSaved }: Props) {
             )}
           </div>
 
-          {/* Original payments */}
-          <div className="space-y-1.5">
-            <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wide">Forma de Pagamento</p>
-            <div className="flex flex-wrap gap-2">
-              {([
-                'dinheiro',
-                'pix',
-                'cartao_credito',
-                'cartao_debito',
-                'fiado',
-              ] as PaymentMethod[]).map(method => (
-                <button
-                  key={method}
-                  onClick={() => setSelectedPaymentMethod(method)}
-                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-sm transition-all ${
-                    selectedPaymentMethod === method
-                      ? 'bg-primary text-primary-foreground'
-                      : 'bg-muted text-foreground hover:bg-muted/80'
-                  }`}
-                >
-                  <span className="font-medium">{paymentMethodLabels[method]}</span>
-                </button>
-              ))}
-            </div>
-            <p className="text-xs text-muted-foreground">
-              Valor final será registrado em <strong>{paymentMethodLabels[selectedPaymentMethod]}</strong>.
-            </p>
+          {/* Payments */}
+          <div className="space-y-2">
+            <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wide">Pagamentos</p>
+            {payments.length > 0 && (
+              <div className="space-y-1.5">
+                {payments.map(p => (
+                  <div key={p.method} className="flex items-center gap-2 p-2 rounded-lg border border-border bg-muted/30">
+                    <span className="flex-1 text-sm font-medium">{paymentMethodLabels[p.method]}</span>
+                    <input
+                      id={`sale-edit-payment-${p.method}`}
+                      type="number"
+                      min={0}
+                      step={0.01}
+                      value={p.amount}
+                      onChange={e => updatePaymentAmount(p.method, parseFloat(e.target.value) || 0)}
+                      className="w-28 text-right text-sm font-medium bg-card border border-border rounded-lg py-1 px-2 tabular-nums"
+                      aria-label={`Valor em ${paymentMethodLabels[p.method]}`}
+                    />
+                    <button
+                      onClick={() => removePayment(p.method)}
+                      className="w-7 h-7 rounded-lg flex items-center justify-center text-destructive hover:bg-destructive/10 transition-all"
+                      aria-label={`Remover ${paymentMethodLabels[p.method]}`}
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+            {remaining > 0.01 && (
+              <>
+                <p className="text-sm text-destructive font-medium tabular-nums">
+                  Falta {formatCurrency(remaining)}. Escolha a forma de pagamento:
+                </p>
+                <div className="flex flex-wrap gap-2">
+                  {([
+                    'dinheiro',
+                    'pix',
+                    'cartao_credito',
+                    'cartao_debito',
+                    'fiado',
+                  ] as PaymentMethod[])
+                    .filter(method => method !== 'fiado' || !!sale.customerId)
+                    .map(method => (
+                      <button
+                        key={method}
+                        onClick={() => addRemainingTo(method)}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-sm bg-muted text-foreground hover:bg-muted/80 transition-all"
+                      >
+                        <span className="font-medium">{paymentMethodLabels[method]}</span>
+                      </button>
+                    ))}
+                </div>
+              </>
+            )}
           </div>
         </div>
 
@@ -318,9 +394,7 @@ export default function SaleEditDialog({ sale, onClose, onSaved }: Props) {
             }`}>
               <span className="flex items-center gap-1.5">
                 <AlertTriangle className="w-4 h-4" />
-                {difference > 0
-                  ? (selectedPaymentMethod === 'fiado' ? 'Valor pendente em fiado' : 'Valor adicional registrado na forma escolhida')
-                  : 'Valor reduzido na venda'}
+                {difference > 0 ? 'Valor adicional na venda' : 'Valor reduzido na venda'}
               </span>
               <span className={`font-bold tabular-nums ${difference > 0 ? 'text-destructive' : 'text-success'}`}>
                 {formatCurrency(Math.abs(difference))}
@@ -337,7 +411,7 @@ export default function SaleEditDialog({ sale, onClose, onSaved }: Props) {
             </button>
             <button
               onClick={handleSave}
-              disabled={!hasChanges || items.length === 0}
+              disabled={!hasChanges || items.length === 0 || Math.abs(remaining) > 0.01}
               className="flex-1 px-4 py-3 rounded-xl bg-primary text-primary-foreground font-bold text-sm hover:bg-primary/90 transition-all active:scale-[0.98] disabled:opacity-40 disabled:cursor-not-allowed"
             >
               Salvar Ajuste

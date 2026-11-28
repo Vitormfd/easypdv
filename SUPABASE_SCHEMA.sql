@@ -52,13 +52,14 @@ CREATE TABLE IF NOT EXISTS customers (
   name TEXT NOT NULL,
   phone TEXT,
   address TEXT,
-  cpf TEXT UNIQUE,
+  cpf TEXT,
   notes TEXT,
   credit_limit DECIMAL(10, 2),
   monthly_limit DECIMAL(10, 2),
   status TEXT NOT NULL DEFAULT 'active', -- 'active' | 'blocked'
   created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
-  updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+  updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+  UNIQUE(user_id, cpf)
 );
 
 CREATE INDEX idx_customers_user_id ON customers(user_id);
@@ -388,60 +389,6 @@ BEFORE UPDATE ON system_config
 FOR EACH ROW
 EXECUTE FUNCTION update_updated_at();
 
--- ============================================================================
--- VIEWS ÚTEIS
--- ============================================================================
-
--- View: Vendas com itens (denormalizados para relatórios)
-CREATE OR REPLACE VIEW v_sales_detailed AS
-SELECT 
-  s.id,
-  s.user_id,
-  s.customer_id,
-  s.customer_name,
-  s.total,
-  s.fiado_amount,
-  s.created_at,
-  json_agg(json_build_object(
-    'product_id', si.product_id,
-    'product_name', si.product_name,
-    'quantity', si.quantity,
-    'unit_price', si.unit_price,
-    'subtotal', si.subtotal,
-    'discount', si.discount
-  )) as items,
-  json_agg(json_build_object(
-    'method', sp.method,
-    'amount', sp.amount
-  )) FILTER (WHERE sp.id IS NOT NULL) as payments
-FROM sales s
-LEFT JOIN sale_items si ON s.id = si.sale_id
-LEFT JOIN sale_payments sp ON s.id = sp.sale_id
-GROUP BY s.id, s.user_id, s.customer_id, s.customer_name, s.total, s.fiado_amount, s.created_at;
-
--- View: Dívida por cliente
-CREATE OR REPLACE VIEW v_customer_debt AS
-SELECT 
-  c.id,
-  c.user_id,
-  c.name,
-  COALESCE(SUM(s.fiado_amount), 0) as total_debt,
-  COALESCE(SUM(dp.amount), 0) as total_paid,
-  COALESCE(SUM(s.fiado_amount), 0) - COALESCE(SUM(dp.amount), 0) as remaining_debt
-FROM customers c
-LEFT JOIN sales s ON c.id = s.customer_id AND s.fiado_amount > 0
-LEFT JOIN debt_payments dp ON c.id = dp.customer_id
-GROUP BY c.id, c.user_id, c.name;
-
--- View: Estoque por produto
-CREATE OR REPLACE VIEW v_stock_summary AS
-SELECT 
-  p.id,
-  p.user_id,
-  p.code,
-  p.name,
-  p.stock,
-  p.min_stock,
-  CASE WHEN p.stock <= p.min_stock THEN 'baixo' ELSE 'ok' END as status
-FROM products p
-ORDER BY p.stock ASC;
+-- As views v_sales_detailed, v_customer_debt e v_stock_summary foram removidas
+-- (migrations/20261129_drop_definer_views_cpf_per_store.sql): ignoravam o RLS
+-- e não eram usadas pelo app.

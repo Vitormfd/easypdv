@@ -6,6 +6,7 @@ import {
   type AuthUser,
 } from '@/lib/supabase/services/auth'
 import { syncWithSupabase } from '@/lib/supabase/sync'
+import { setStorageOwner } from '@/lib/persist'
 
 export function useAuth() {
   const [user, setUser] = useState<AuthUser | null>(null)
@@ -17,14 +18,19 @@ export function useAuth() {
     const initAuth = async () => {
       setLoading(true)
       const currentUser = await getCurrentUser()
+      if (currentUser) {
+        // Carrega os dados locais desta conta antes de mostrar qualquer tela.
+        await setStorageOwner(currentUser.id)
+      }
       setUser(currentUser)
       if (currentUser) {
-        await syncWithSupabase()
+        await syncWithSupabase({ force: true })
       }
       setLoading(false)
 
       // Subscribe to auth changes
       unsubscribeRef.current = onAuthStateChange(async (authUser) => {
+        if (authUser) await setStorageOwner(authUser.id)
         setUser(authUser)
         if (authUser) {
           await syncWithSupabase()

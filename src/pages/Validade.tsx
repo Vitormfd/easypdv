@@ -1,4 +1,5 @@
 import { useState, useEffect, useMemo } from 'react';
+import { storage } from '@/lib/persist';
 import { AlertTriangle, Calendar, CheckCircle, Clock, Package } from 'lucide-react';
 import type { Product } from '@/types/pdv';
 import { getProducts } from '@/lib/store';
@@ -17,13 +18,13 @@ interface ExpiryEntry {
 
 function getExpiryEntries(): ExpiryEntry[] {
   try {
-    const data = localStorage.getItem('pdv_expiry_entries');
+    const data = storage.getItem('pdv_expiry_entries');
     return data ? JSON.parse(data) : [];
   } catch { return []; }
 }
 
 function saveExpiryEntries(entries: ExpiryEntry[]) {
-  localStorage.setItem('pdv_expiry_entries', JSON.stringify(entries));
+  storage.setItem('pdv_expiry_entries', JSON.stringify(entries));
 }
 
 export default function ValidadePage() {

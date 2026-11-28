@@ -2,7 +2,7 @@ import { useRef, useState } from 'react';
 import { Upload, FileSpreadsheet, X, Check, AlertTriangle } from 'lucide-react';
 import { read, utils } from 'xlsx';
 import type { ProductUnit } from '@/types/pdv';
-import { saveProduct, getProducts } from '@/lib/store';
+import { saveProduct, getProducts, findProductConflict } from '@/lib/store';
 import { toast } from 'sonner';
 
 interface ImportRow {
@@ -73,7 +73,9 @@ export default function ImportProducts({ onDone }: Props) {
           }
         });
 
-        const existingCodes = new Set(getProducts().map(p => p.code));
+        const existingProducts = getProducts();
+        const seenCodes = new Set<string>();
+        const seenBarcodes = new Set<string>();
 
         const parsed: ImportRow[] = json.map((row) => {
           const r: Partial<ImportRow> = {};
@@ -101,10 +103,20 @@ export default function ImportProducts({ onDone }: Props) {
             valid: true,
           };
 
+          const codeKey = item.code.toLowerCase();
+          const barcodeKey = item.barcode?.trim() || '';
           if (!item.name) { item.valid = false; item.error = 'Sem nome'; }
           else if (!item.code) { item.valid = false; item.error = 'Sem código'; }
-          else if (existingCodes.has(item.code)) { item.valid = false; item.error = 'Código já existe'; }
+          else if (findProductConflict({ code: item.code }, undefined, existingProducts)) { item.valid = false; item.error = 'Código já existe'; }
+          else if (barcodeKey && findProductConflict({ barcode: barcodeKey }, undefined, existingProducts)) { item.valid = false; item.error = 'Código de barras já existe'; }
+          else if (seenCodes.has(codeKey)) { item.valid = false; item.error = 'Código repetido na planilha'; }
+          else if (barcodeKey && seenBarcodes.has(barcodeKey)) { item.valid = false; item.error = 'Código de barras repetido na planilha'; }
           else if (item.price <= 0) { item.valid = false; item.error = 'Sem preço'; }
+
+          if (item.valid) {
+            seenCodes.add(codeKey);
+            if (barcodeKey) seenBarcodes.add(barcodeKey);
+          }
 
           return item;
         });

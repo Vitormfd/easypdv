@@ -1,4 +1,5 @@
 import type { Product } from '@/types/pdv';
+import { storage } from './persist';
 import { getSales } from './store';
 
 export interface RestockSuggestion {
@@ -44,7 +45,7 @@ export function getRestockSuggestions(products: Product[]): RestockSuggestion[] 
 // Lista de itens marcados como "comprados"
 export function getPurchasedItems(): string[] {
   try {
-    return JSON.parse(localStorage.getItem('pdv_purchased_items') || '[]');
+    return JSON.parse(storage.getItem('pdv_purchased_items') || '[]');
   } catch { return []; }
 }
 
@@ -53,9 +54,9 @@ export function togglePurchased(productId: string) {
   const idx = items.indexOf(productId);
   if (idx >= 0) items.splice(idx, 1);
   else items.push(productId);
-  localStorage.setItem('pdv_purchased_items', JSON.stringify(items));
+  storage.setItem('pdv_purchased_items', JSON.stringify(items));
 }
 
 export function clearPurchased() {
-  localStorage.removeItem('pdv_purchased_items');
+  storage.removeItem('pdv_purchased_items');
 }

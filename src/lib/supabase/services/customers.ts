@@ -98,14 +98,15 @@ export async function updateCustomerInSupabase(id: string, updates: Partial<Cust
     const userId = await getCurrentUserId()
     if (!userId) return false
 
+    // Campo presente com valor vazio = apagar no Supabase (ex.: remover o limite de crédito).
     const updateData: any = {}
     if (updates.name) updateData.name = updates.name
-    if (updates.phone) updateData.phone = updates.phone
-    if (updates.address !== undefined) updateData.address = updates.address
-    if (updates.cpf !== undefined) updateData.cpf = updates.cpf
-    if (updates.notes !== undefined) updateData.notes = updates.notes
-    if (updates.creditLimit !== undefined) updateData.credit_limit = updates.creditLimit
-    if (updates.monthlyLimit !== undefined) updateData.monthly_limit = updates.monthlyLimit
+    if ('phone' in updates) updateData.phone = updates.phone ?? ''
+    if ('address' in updates) updateData.address = updates.address || null
+    if ('cpf' in updates) updateData.cpf = updates.cpf || null
+    if ('notes' in updates) updateData.notes = updates.notes || null
+    if ('creditLimit' in updates) updateData.credit_limit = updates.creditLimit ?? null
+    if ('monthlyLimit' in updates) updateData.monthly_limit = updates.monthlyLimit ?? null
     if (updates.status) updateData.status = updates.status
 
     const { error } = await supabase

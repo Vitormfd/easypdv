@@ -2,7 +2,7 @@ import { useState, useEffect, useMemo } from 'react';
 import { Plus, Search, AlertTriangle, Edit2, Trash2, PackagePlus, X, Upload, Download, ToggleLeft, ToggleRight } from 'lucide-react';
 import type { Product, ProductUnit } from '@/types/pdv';
 import ImportProducts from '@/components/ImportProducts';
-import { getProducts, saveProduct, updateProduct, deleteProduct, saveStockEntry } from '@/lib/store';
+import { getProducts, saveProduct, updateProduct, deleteProduct, saveStockEntry, findProductConflict } from '@/lib/store';
 import { formatCurrency, unitLabels } from '@/lib/format';
 import { exportProductsToExcel } from '@/lib/exportExcel';
 import { toast } from 'sonner';
@@ -51,6 +51,8 @@ export default function EstoquePage() {
 
   const handleSave = () => {
     if (!form.name || !form.code) { toast.error('Preencha nome e código'); return; }
+    const conflict = findProductConflict({ code: form.code, barcode: form.barcode }, editingId ?? undefined);
+    if (conflict) { toast.error(conflict); return; }
     const data: any = { ...form };
     if (!data.barcode) delete data.barcode;
     if (!data.expiryDate) delete data.expiryDate;
