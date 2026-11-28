@@ -86,7 +86,7 @@ CREATE INDEX idx_sales_created_at ON sales(user_id, created_at);
 CREATE TABLE IF NOT EXISTS sale_items (
   id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
   sale_id UUID NOT NULL REFERENCES sales(id) ON DELETE CASCADE,
-  product_id UUID NOT NULL REFERENCES products(id) ON DELETE RESTRICT,
+  product_id UUID REFERENCES products(id) ON DELETE RESTRICT, -- NULL = débito manual / saldo importado
   product_name TEXT NOT NULL,
   quantity DECIMAL(10, 3) NOT NULL,
   unit_price DECIMAL(10, 2) NOT NULL,
@@ -156,7 +156,7 @@ CREATE INDEX idx_sale_adjustments_sale_id ON sale_adjustments(sale_id);
 CREATE TABLE IF NOT EXISTS adjustment_items (
   id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
   adjustment_id UUID NOT NULL REFERENCES sale_adjustments(id) ON DELETE CASCADE,
-  product_id UUID NOT NULL REFERENCES products(id) ON DELETE RESTRICT,
+  product_id UUID REFERENCES products(id) ON DELETE RESTRICT, -- NULL = débito manual / saldo importado
   product_name TEXT NOT NULL,
   quantity DECIMAL(10, 3) NOT NULL,
   unit_price DECIMAL(10, 2) NOT NULL,

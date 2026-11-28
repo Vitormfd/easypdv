@@ -1,18 +1,19 @@
 // src/lib/supabase/services/sale-adjustments.ts
 import { supabase, isSupabaseEnabled, getCurrentUserId } from '../client'
 import type { SaleAdjustment, PaymentEntry, Sale } from '@/types/pdv'
+import { toRemoteProductId, fromRemoteProductId } from './sales'
 
 type SaleItem = Sale['items'][number]
 
 function mapAdjustmentItemRow(row: {
-  product_id: string
+  product_id: string | null
   product_name: string
   quantity: number | string
   unit_price: number | string
   subtotal: number | string
 }): SaleItem {
   return {
-    productId: row.product_id,
+    productId: fromRemoteProductId(row.product_id, row.product_name),
     productName: row.product_name,
     quantity: parseFloat(String(row.quantity)),
     unitPrice: parseFloat(String(row.unit_price)),
@@ -106,7 +107,7 @@ export async function getSaleAdjustmentsFromSupabase(): Promise<SaleAdjustment[]
       id: adj.id,
       saleId: adj.sale_id,
       items: (adj.adjustment_items || []).map((i: any) => ({
-        productId: i.product_id,
+        productId: fromRemoteProductId(i.product_id, i.product_name),
         productName: i.product_name,
         quantity: parseFloat(i.quantity),
         unitPrice: parseFloat(i.unit_price),
@@ -159,7 +160,7 @@ export async function getAdjustmentsForSaleFromSupabase(saleId: string): Promise
       id: adj.id,
       saleId: adj.sale_id,
       items: (adj.adjustment_items || []).map((i: any) => ({
-        productId: i.product_id,
+        productId: fromRemoteProductId(i.product_id, i.product_name),
         productName: i.product_name,
         quantity: parseFloat(i.quantity),
         unitPrice: parseFloat(i.unit_price),
@@ -213,7 +214,7 @@ export async function saveSaleAdjustmentToSupabase(adj: Omit<SaleAdjustment, 'id
         .insert(
           adj.items.map(item => ({
             adjustment_id: adjustment.id,
-            product_id: item.productId,
+            product_id: toRemoteProductId(item.productId),
             product_name: item.productName,
             quantity: item.quantity,
             unit_price: item.unitPrice,

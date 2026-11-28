@@ -5,6 +5,7 @@
  */
 
 import { supabase, isSupabaseEnabled, getCurrentUserId } from './client'
+import { toRemoteProductId } from './services/sales'
 
 /**
  * Inicializar configuração do usuário no Supabase
@@ -154,7 +155,7 @@ export async function migrateLocalDataToSupabase(localData: {
             .insert(
               sale.items.map(item => ({
                 sale_id: createdSale.id,
-                product_id: item.productId,
+                product_id: toRemoteProductId(item.productId),
                 product_name: item.productName,
                 quantity: item.quantity,
                 unit_price: item.unitPrice,

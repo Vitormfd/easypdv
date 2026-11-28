@@ -4,15 +4,35 @@ import type { Sale, PaymentEntry } from '@/types/pdv'
 
 type SaleItem = Sale['items'][number]
 
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+/** Nome usado pela importação de clientes (ImportCustomers.tsx) para o saldo importado. */
+const IMPORT_ITEM_NAME_PREFIX = 'Saldo importado'
+
+/**
+ * Itens sem produto real (débito manual e saldo importado) usam IDs sintéticos
+ * ('manual_debt', 'import'). A coluna sale_items.product_id é UUID, então
+ * esses IDs vão como null para o Supabase.
+ */
+export function toRemoteProductId(productId: string | null | undefined): string | null {
+  return productId && UUID_REGEX.test(productId) ? productId : null
+}
+
+/** Reconstrói o ID sintético local a partir de um item salvo sem product_id. */
+export function fromRemoteProductId(productId: string | null, productName: string): string {
+  if (productId) return productId
+  return productName?.startsWith(IMPORT_ITEM_NAME_PREFIX) ? 'import' : 'manual_debt'
+}
+
 function mapSaleItemRow(row: {
-  product_id: string
+  product_id: string | null
   product_name: string
   quantity: number | string
   unit_price: number | string
   subtotal: number | string
 }): SaleItem {
   return {
-    productId: row.product_id,
+    productId: fromRemoteProductId(row.product_id, row.product_name),
     productName: row.product_name,
     quantity: parseFloat(String(row.quantity)),
     unitPrice: parseFloat(String(row.unit_price)),
@@ -144,7 +164,7 @@ export async function backfillSaleItemsToSupabase(
       .insert(
         items.map(item => ({
           sale_id: saleId,
-          product_id: item.productId,
+          product_id: toRemoteProductId(item.productId),
           product_name: item.productName?.trim() || 'Produto',
           quantity: item.quantity,
           unit_price: item.unitPrice,
