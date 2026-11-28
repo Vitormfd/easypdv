@@ -257,21 +257,34 @@ export default function PDVPage() {
 
     const primaryMethod = payments.reduce((a, b) => a.amount >= b.amount ? a : b).method;
 
-    const newSale = saveSale({
-      items: cart.map(i => ({
-        productId: i.product.id,
-        productName: i.product.name,
-        quantity: i.quantity,
-        unitPrice: i.product.price,
-        subtotal: i.subtotal,
-      })),
-      total,
-      payments,
-      paymentMethod: primaryMethod,
-      customerId: hasFiado ? selectedCustomer?.id : undefined,
-      customerName: hasFiado ? selectedCustomer?.name : undefined,
-      fiadoAmount: hasFiado ? fiadoAmount : undefined,
-    });
+    let newSale: ReturnType<typeof saveSale>;
+    try {
+      newSale = saveSale({
+        items: cart.map(i => ({
+          productId: i.product.id,
+          productName: i.product.name,
+          quantity: i.quantity,
+          unitPrice: i.product.price,
+          subtotal: i.subtotal,
+        })),
+        total,
+        payments,
+        paymentMethod: primaryMethod,
+        customerId: hasFiado ? selectedCustomer?.id : undefined,
+        customerName: hasFiado ? selectedCustomer?.name : undefined,
+        fiadoAmount: hasFiado ? fiadoAmount : undefined,
+      });
+    } catch (error) {
+      console.error('[PDV] Erro ao finalizar venda:', error);
+      const isQuota = error instanceof DOMException && (error.name === 'QuotaExceededError' || error.code === 22);
+      toast.error(
+        isQuota
+          ? 'Não foi possível salvar a venda: o armazenamento do navegador está cheio.'
+          : `Não foi possível salvar a venda: ${error instanceof Error ? error.message : String(error)}`,
+        { duration: 10000 }
+      );
+      return;
+    }
 
     setLastSale(newSale);
     setSaleComplete(true);

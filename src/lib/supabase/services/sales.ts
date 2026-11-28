@@ -4,7 +4,9 @@ import type { Sale, PaymentEntry } from '@/types/pdv'
 
 type SaleItem = Sale['items'][number]
 
-const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+const SALES_PAGE_SIZE = 1000
+
+const UUID_REGEX =/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
 /** Nome usado pela importação de clientes (ImportCustomers.tsx) para o saldo importado. */
 const IMPORT_ITEM_NAME_PREFIX = 'Saldo importado'
@@ -284,28 +286,36 @@ export async function getSalesByDateRangeFromSupabase(start: Date, end: Date): P
     const userId = await getCurrentUserId()
     if (!userId) return []
 
-    // OPTIMIZATION: Single query with joins instead of N+1
-    const { data: sales, error: salesError } = await supabase
-      .from('sales')
-      .select(`
-        id,
-        total,
-        payment_method,
-        customer_id,
-        customer_name,
-        created_at,
-        fiado_amount,
-        sale_items(product_id, product_name, quantity, unit_price, subtotal),
-        sale_payments(method, amount)
-      `)
-      .eq('user_id', userId)
-      .gte('created_at', start.toISOString())
-      .lte('created_at', end.toISOString())
-      .order('created_at', { ascending: false })
+    // O PostgREST devolve no máximo 1000 linhas por requisição; sem paginar,
+    // lojas com mais de 1000 vendas no período perdiam as mais antigas.
+    const sales: any[] = []
+    for (let from = 0; ; from += SALES_PAGE_SIZE) {
+      const { data: page, error: salesError } = await supabase
+        .from('sales')
+        .select(`
+          id,
+          total,
+          payment_method,
+          customer_id,
+          customer_name,
+          created_at,
+          fiado_amount,
+          sale_items(product_id, product_name, quantity, unit_price, subtotal),
+          sale_payments(method, amount)
+        `)
+        .eq('user_id', userId)
+        .gte('created_at', start.toISOString())
+        .lte('created_at', end.toISOString())
+        .order('created_at', { ascending: false })
+        .order('id', { ascending: true })
+        .range(from, from + SALES_PAGE_SIZE - 1)
 
-    if (salesError) throw salesError
+      if (salesError) throw salesError
+      sales.push(...(page || []))
+      if (!page || page.length < SALES_PAGE_SIZE) break
+    }
 
-    return (sales || []).map((sale: any) => ({
+    return sales.map((sale: any) => ({
       id: sale.id,
       items: (sale.sale_items || []).map((i: any) => mapSaleItemRow(i)),
       total: parseFloat(sale.total),

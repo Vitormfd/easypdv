@@ -449,13 +449,16 @@ async function syncSalesInBackground() {
     const olderLocalSales = visibleLocalSales.filter((sale) => !mergedRecentIds.has(sale.id))
     const mergedSales = [...olderLocalSales, ...mergedRecentSales]
 
-    // Repõe itens no Supabase quando o remoto veio sem itens mas o local ainda tem.
+    // Repõe itens no Supabase quando a venda existe lá sem itens mas o local ainda tem.
+    // Vendas que não existem no Supabase ficam de fora: inserir itens nelas é
+    // barrado pelo RLS (403) e repetia a cada sync.
+    const remoteSalesById = new Map(visibleSupabaseSales.map((remote) => [remote.id, remote]))
     await Promise.allSettled(
       mergedRecentSales
         .filter((sale) => (sale.items?.length ?? 0) > 0)
         .map(async (sale) => {
-          const remoteSale = visibleSupabaseSales.find((remote) => remote.id === sale.id)
-          if (!remoteSale || (remoteSale.items?.length ?? 0) === 0) {
+          const remoteSale = remoteSalesById.get(sale.id)
+          if (remoteSale && (remoteSale.items?.length ?? 0) === 0) {
             await backfillSaleItemsToSupabase(sale.id, sale.items)
           }
         })
