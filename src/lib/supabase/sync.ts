@@ -10,6 +10,7 @@
  */
 
 import { getCurrentUserId, isSupabaseEnabled } from './client'
+import { storage } from '../persist'
 import {
   getProductsFromSupabase,
   saveProductToSupabase,
@@ -69,7 +70,7 @@ const PENDING_SALE_DELETIONS_KEY = 'pdv_sales_pending_deletions'
 
 function getPendingSaleDeletionIds(): string[] {
   try {
-    const raw = localStorage.getItem(PENDING_SALE_DELETIONS_KEY)
+    const raw = storage.getItem(PENDING_SALE_DELETIONS_KEY)
     const parsed = raw ? JSON.parse(raw) : []
     return Array.isArray(parsed) ? parsed.filter((id): id is string => typeof id === 'string') : []
   } catch {
@@ -78,7 +79,7 @@ function getPendingSaleDeletionIds(): string[] {
 }
 
 function setPendingSaleDeletionIds(ids: string[]) {
-  localStorage.setItem(PENDING_SALE_DELETIONS_KEY, JSON.stringify(Array.from(new Set(ids))))
+  storage.setItem(PENDING_SALE_DELETIONS_KEY, JSON.stringify(Array.from(new Set(ids))))
 }
 
 export function markSalePendingDeletion(saleId: string) {
@@ -113,7 +114,7 @@ function notifyDataUpdated(key: string) {
 
 function syncLocalSnapshot(key: string, data: unknown, options?: { preventShrink?: boolean }) {
   const next = JSON.stringify(data)
-  const current = localStorage.getItem(key)
+  const current = storage.getItem(key)
 
   if (options?.preventShrink) {
     try {
@@ -129,7 +130,7 @@ function syncLocalSnapshot(key: string, data: unknown, options?: { preventShrink
   }
 
   if (current !== next) {
-    localStorage.setItem(key, next)
+    storage.setItem(key, next)
     notifyDataUpdated(key)
   }
 }
@@ -138,7 +139,7 @@ function syncCashRegistersSnapshot(supabaseRegisters: unknown) {
   const nextRegisters = Array.isArray(supabaseRegisters)
     ? supabaseRegisters.filter(isSyncCashRegister)
     : []
-  const currentRaw = localStorage.getItem('pdv_cash_registers')
+  const currentRaw = storage.getItem('pdv_cash_registers')
   const currentRegisters: unknown = currentRaw ? JSON.parse(currentRaw) : []
   const localList = Array.isArray(currentRegisters)
     ? currentRegisters.filter(isSyncCashRegister)
@@ -146,7 +147,7 @@ function syncCashRegistersSnapshot(supabaseRegisters: unknown) {
 
   const hasLocalOpen = localList.some((r) => r.status === 'open')
   const hasSupabaseOpen = nextRegisters.some((r) => r.status === 'open')
-  const justClosedAt = Number(localStorage.getItem('pdv_cash_just_closed_at') || 0)
+  const justClosedAt = Number(storage.getItem('pdv_cash_just_closed_at') || 0)
   const inCloseGraceWindow = justClosedAt > 0 && (Date.now() - justClosedAt) < CASH_REOPEN_GRACE_MS
 
   // Evita "caixa fechado" falso por atraso de sincronização do registro aberto.
@@ -255,7 +256,7 @@ export async function syncWithSupabase() {
 async function syncProductsInBackground() {
   try {
     const supabaseProducts = await getProductsFromSupabase()
-    const localProductsRaw = localStorage.getItem('pdv_products')
+    const localProductsRaw = storage.getItem('pdv_products')
     const localProducts = localProductsRaw ? JSON.parse(localProductsRaw) : []
     const localActiveById = new Map(
       (Array.isArray(localProducts) ? localProducts : []).map((p: any) => [p?.id, p?.isActive])
@@ -291,7 +292,7 @@ async function syncCustomersInBackground() {
 
 function readLocalSales(): Sale[] {
   try {
-    const raw = localStorage.getItem('pdv_sales')
+    const raw = storage.getItem('pdv_sales')
     const parsed = raw ? JSON.parse(raw) : []
     return Array.isArray(parsed) ? parsed : []
   } catch {
@@ -433,7 +434,7 @@ async function syncSalesInBackground() {
     const activePendingDeletionIds = new Set(getPendingSaleDeletionIds())
     const visibleSupabaseSales = supabaseSales.filter((sale) => !activePendingDeletionIds.has(sale.id))
     
-    const localSalesRaw = localStorage.getItem('pdv_sales')
+    const localSalesRaw = storage.getItem('pdv_sales')
     const localSales: Sale[] = Array.isArray(localSalesRaw ? JSON.parse(localSalesRaw) : [])
       ? (localSalesRaw ? JSON.parse(localSalesRaw) : [])
       : []

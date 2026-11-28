@@ -1,4 +1,5 @@
 import { utils, writeFile } from 'xlsx';
+import { storage } from './persist';
 
 export type PlanId = 'basico' | 'completo' | 'pro';
 
@@ -78,13 +79,13 @@ const featureMinPlan: Record<Feature, PlanId> = {
 const planLevel: Record<PlanId, number> = { basico: 0, completo: 1, pro: 2 };
 
 export function getCurrentPlan(): PlanId {
-  const stored = localStorage.getItem('pdv_plan');
+  const stored = storage.getItem('pdv_plan');
   if (stored === 'basico' || stored === 'completo' || stored === 'pro') return stored;
   return 'basico';
 }
 
 export function setCurrentPlan(plan: PlanId) {
-  localStorage.setItem('pdv_plan', plan);
+  storage.setItem('pdv_plan', plan);
 }
 
 export function canAccess(feature: Feature): boolean {
@@ -105,8 +106,8 @@ export function getPlanInfo(id: PlanId): Plan {
 
 // Backup: export sales and cash register data as Excel
 export function downloadBackup() {
-  const sales = JSON.parse(localStorage.getItem('pdv_sales') || '[]');
-  const registers = JSON.parse(localStorage.getItem('pdv_cash_registers') || '[]');
+  const sales = JSON.parse(storage.getItem('pdv_sales') || '[]');
+  const registers = JSON.parse(storage.getItem('pdv_cash_registers') || '[]');
 
   const salesRows = sales
     .filter((s: any) => !s.items?.every((i: any) => i.productId === 'import'))
@@ -150,7 +151,7 @@ export function downloadBackup() {
 
 // Backup de um caixa específico
 export function downloadRegisterBackup(register: import('@/types/pdv').CashRegister) {
-  const allSales = JSON.parse(localStorage.getItem('pdv_sales') || '[]');
+  const allSales = JSON.parse(storage.getItem('pdv_sales') || '[]');
   const openedAt = new Date(register.openedAt);
   const closedAt = register.closedAt ? new Date(register.closedAt) : new Date();
 
@@ -199,7 +200,7 @@ export function downloadRegisterBackup(register: import('@/types/pdv').CashRegis
 
 // Monthly report summary
 export function generateMonthlyReport(): { month: string; totalSales: number; totalRevenue: number; topProducts: { name: string; qty: number }[] } {
-  const salesRaw = JSON.parse(localStorage.getItem('pdv_sales') || '[]');
+  const salesRaw = JSON.parse(storage.getItem('pdv_sales') || '[]');
   const now = new Date();
   const monthStart = new Date(now.getFullYear(), now.getMonth(), 1);
   const monthSales = salesRaw.filter((s: any) => new Date(s.createdAt) >= monthStart);

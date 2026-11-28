@@ -7,13 +7,14 @@ import { saveDebtPaymentToSupabase, deleteDebtPaymentFromSupabase } from './supa
 import { saveStockEntryToSupabase } from './supabase/services/stock';
 import { saveSaleAdjustmentToSupabase } from './supabase/services/sale-adjustments';
 import { openCashRegisterInSupabase, closeCashRegisterInSupabase } from './supabase/services/cash-register';
+import { storage } from './persist';
 
 // Inicializa sync em background
 initializeSync();
 
 function get<T>(key: string): T[] {
   try {
-    const data = localStorage.getItem(key);
+    const data = storage.getItem(key);
     if (!data) return [];
 
     const parsed = JSON.parse(data);
@@ -24,7 +25,7 @@ function get<T>(key: string): T[] {
 }
 
 function set<T>(key: string, data: T[]) {
-  localStorage.setItem(key, JSON.stringify(data));
+  storage.setItem(key, JSON.stringify(data));
 }
 
 function emitDataUpdated(key: string) {
@@ -43,7 +44,7 @@ const PRODUCT_ACTIVE_MAP_KEY = 'pdv_product_active_map';
 
 function getProductActiveMap(): Record<string, boolean> {
   try {
-    const raw = localStorage.getItem(PRODUCT_ACTIVE_MAP_KEY);
+    const raw = storage.getItem(PRODUCT_ACTIVE_MAP_KEY);
     const parsed = raw ? JSON.parse(raw) : {};
     return parsed && typeof parsed === 'object' ? parsed : {};
   } catch {
@@ -54,13 +55,13 @@ function getProductActiveMap(): Record<string, boolean> {
 function setProductActiveState(productId: string, isActive: boolean) {
   const map = getProductActiveMap();
   map[productId] = isActive;
-  localStorage.setItem(PRODUCT_ACTIVE_MAP_KEY, JSON.stringify(map));
+  storage.setItem(PRODUCT_ACTIVE_MAP_KEY, JSON.stringify(map));
 }
 
 function removeProductActiveState(productId: string) {
   const map = getProductActiveMap();
   delete map[productId];
-  localStorage.setItem(PRODUCT_ACTIVE_MAP_KEY, JSON.stringify(map));
+  storage.setItem(PRODUCT_ACTIVE_MAP_KEY, JSON.stringify(map));
 }
 
 // ---- Produtos ----
@@ -445,7 +446,7 @@ export function getSalesByDateRange(start: Date, end: Date): Sale[] {
 // ---- Caixa ----
 function getOne<T>(key: string): T | null {
   try {
-    const data = localStorage.getItem(key);
+    const data = storage.getItem(key);
     if (!data) return null;
 
     const parsed = JSON.parse(data);
@@ -480,7 +481,7 @@ export function openCashRegister(openingAmount: number): CashRegister {
   };
   registers.push(register);
   set('pdv_cash_registers', registers);
-  localStorage.removeItem('pdv_cash_just_closed_at');
+  storage.removeItem('pdv_cash_just_closed_at');
   emitDataUpdated('pdv_cash_registers');
   openCashRegisterInSupabase(register.openingAmount, register.id).catch(err => console.error('[Sync] openCashRegister:', err));
   return register;
@@ -527,7 +528,7 @@ export function closeCashRegister(closingAmount: number): CashRegister {
 
   const registers = getCashRegisters().map(r => r.id === register.id ? updated : r);
   set('pdv_cash_registers', registers);
-  localStorage.setItem('pdv_cash_just_closed_at', Date.now().toString());
+  storage.setItem('pdv_cash_just_closed_at', Date.now().toString());
   emitDataUpdated('pdv_cash_registers');
   closeCashRegisterInSupabase(updated.closingAmount || 0).catch(err => console.error('[Sync] closeCashRegister:', err));
   return updated;
@@ -536,10 +537,10 @@ export function closeCashRegister(closingAmount: number): CashRegister {
 /** Get live totals for the currently open register */
 // ---- Nome do sistema ----
 export function getSystemName(): string {
-  return localStorage.getItem('pdv_system_name') || 'EasyCleanPDV';
+  return storage.getItem('pdv_system_name') || 'EasyCleanPDV';
 }
 export function setSystemName(name: string) {
-  localStorage.setItem('pdv_system_name', name);
+  storage.setItem('pdv_system_name', name);
 }
 
 // ---- Config de impressão ----
@@ -565,29 +566,29 @@ const defaultPrintConfig: PrintConfig = {
 
 export function getPrintConfig(): PrintConfig {
   try {
-    const data = localStorage.getItem('pdv_print_config');
+    const data = storage.getItem('pdv_print_config');
     return data ? { ...defaultPrintConfig, ...JSON.parse(data) } : defaultPrintConfig;
   } catch { return defaultPrintConfig; }
 }
 
 export function savePrintConfig(config: PrintConfig) {
-  localStorage.setItem('pdv_print_config', JSON.stringify(config));
+  storage.setItem('pdv_print_config', JSON.stringify(config));
 }
 
 export function isAutoPrintEnabled(): boolean {
-  return localStorage.getItem('pdv_auto_print') === 'true';
+  return storage.getItem('pdv_auto_print') === 'true';
 }
 
 export function setAutoPrintEnabled(enabled: boolean) {
-  localStorage.setItem('pdv_auto_print', enabled ? 'true' : 'false');
+  storage.setItem('pdv_auto_print', enabled ? 'true' : 'false');
 }
 
 export function isBackupOnCloseEnabled(): boolean {
-  return localStorage.getItem('pdv_backup_on_close') !== 'false';
+  return storage.getItem('pdv_backup_on_close') !== 'false';
 }
 
 export function setBackupOnCloseEnabled(enabled: boolean) {
-  localStorage.setItem('pdv_backup_on_close', enabled ? 'true' : 'false');
+  storage.setItem('pdv_backup_on_close', enabled ? 'true' : 'false');
 }
 
 export function getOpenRegisterTotals() {
