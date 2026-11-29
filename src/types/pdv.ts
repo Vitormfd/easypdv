@@ -43,7 +43,13 @@ export interface Sale {
   fiadoAmount?: number;
   isDebtPayment?: boolean;
   createdAt: string;
+  /** Vendas não são mais apagadas: cancelar marca a venda e guarda o motivo. */
+  status?: SaleStatus;
+  cancelledAt?: string;
+  cancelReason?: string;
 }
+
+export type SaleStatus = 'completed' | 'cancelled';
 
 export type CustomerStatus = 'active' | 'blocked';
 
@@ -66,6 +72,9 @@ export interface DebtPayment {
   amount: number;
   paymentMethod?: PaymentMethod;
   createdAt: string;
+  /** Venda espelho criada junto com o recebimento. */
+  saleId?: string;
+  cancelledAt?: string;
 }
 
 export interface StockEntry {
@@ -73,6 +82,30 @@ export interface StockEntry {
   productId: string;
   quantity: number;
   createdAt: string;
+}
+
+/** Origem de uma movimentação de estoque. */
+export type StockMovementOrigin =
+  | 'inicial'
+  | 'entrada'
+  | 'saida'
+  | 'inventario'
+  | 'venda'
+  | 'cancelamento'
+  | 'edicao_venda';
+
+export interface StockMovement {
+  id: string;
+  productId: string;
+  /** 'delta' soma a quantidade ao estoque; 'set' (inventário) define o estoque. */
+  mode: 'delta' | 'set';
+  quantity: number;
+  origin: StockMovementOrigin;
+  reason?: string;
+  createdAt: string;
+  /** Saldo depois da movimentação (vem do servidor). */
+  balanceAfter?: number;
+  saleId?: string;
 }
 
 export interface SaleAdjustment {

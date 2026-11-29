@@ -1,24 +1,46 @@
-import type { Product, Sale, Customer, DebtPayment, StockEntry, SaleAdjustment, CashRegister, PaymentEntry } from '@/types/pdv';
-import { clearPendingSaleDeletion, initializeSync, markSalePendingDeletion, repairLocalSalesMissingItems } from './supabase/sync';
-import { saveProductToSupabase, updateProductInSupabase, deleteProductFromSupabase } from './supabase/services/products';
-import { saveSaleToSupabase, deleteSaleFromSupabase } from './supabase/services/sales';
-import { saveCustomerToSupabase, updateCustomerInSupabase } from './supabase/services/customers';
-import { saveDebtPaymentToSupabase, deleteDebtPaymentFromSupabase } from './supabase/services/debt-payments';
-import { saveStockEntryToSupabase } from './supabase/services/stock';
-import { saveSaleAdjustmentToSupabase } from './supabase/services/sale-adjustments';
-import { openCashRegisterInSupabase, closeCashRegisterInSupabase } from './supabase/services/cash-register';
+import type {
+  Product,
+  Sale,
+  Customer,
+  DebtPayment,
+  StockEntry,
+  SaleAdjustment,
+  CashRegister,
+  PaymentEntry,
+  StockMovement,
+  StockMovementOrigin,
+} from '@/types/pdv';
+import { initializeSync, repairLocalSalesMissingItems } from './supabase/sync';
 import { storage } from './persist';
+import {
+  collectOverlayEntries,
+  enqueue,
+  roundQty,
+  sumDebtDeltas,
+  getPendingEntries,
+  type OutboxEffects,
+} from './outbox';
+import { getDebtSnapshot, getLocalOnly, isLocalOnly, removeLocalOnly } from './sync-state';
 
 // Inicializa sync em background
 initializeSync();
 
-function get<T>(key: string): T[] {
-  try {
-    const data = storage.getItem(key);
-    if (!data) return [];
+/**
+ * Leitura com cache: a lista só é convertida de novo quando o texto salvo
+ * muda. Devolve uma cópia rasa para quem chamar poder alterar a lista.
+ */
+const parseCache = new Map<string, { raw: string; value: unknown[] }>();
 
-    const parsed = JSON.parse(data);
-    return Array.isArray(parsed) ? parsed : [];
+function get<T>(key: string): T[] {
+  const raw = storage.getItem(key);
+  if (!raw) return [];
+  const cached = parseCache.get(key);
+  if (cached && cached.raw === raw) return cached.value.slice() as T[];
+  try {
+    const parsed = JSON.parse(raw);
+    const value = Array.isArray(parsed) ? parsed : [];
+    parseCache.set(key, { raw, value });
+    return value.slice() as T[];
   } catch {
     return [];
   }
@@ -39,6 +61,8 @@ function genId() {
   }
   return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
 }
+
+const round2 = (value: number) => Math.round(value * 100) / 100;
 
 const PRODUCT_ACTIVE_MAP_KEY = 'pdv_product_active_map';
 
@@ -64,6 +88,57 @@ function removeProductActiveState(productId: string) {
   storage.setItem(PRODUCT_ACTIVE_MAP_KEY, JSON.stringify(map));
 }
 
+// ---- Estoque local ----
+
+/** Variação de estoque por produto para uma lista de itens (sinal -1 = saída). */
+function itemStockDeltas(items: Sale['items'], sign: 1 | -1): Record<string, number> {
+  const known = new Set(get<Product>('pdv_products').map(p => p.id));
+  const deltas: Record<string, number> = {};
+  for (const item of items ?? []) {
+    if (!known.has(item.productId)) continue;
+    deltas[item.productId] = roundQty((deltas[item.productId] ?? 0) + sign * item.quantity);
+  }
+  return deltas;
+}
+
+/** Aplica variações no estoque mostrado neste computador. Pode ficar negativo. */
+function applyLocalStockDeltas(deltas: Record<string, number>) {
+  const ids = Object.keys(deltas);
+  if (ids.length === 0) return;
+  const products = get<Product>('pdv_products').map(p =>
+    p.id in deltas ? { ...p, stock: roundQty((p.stock ?? 0) + deltas[p.id]) } : p
+  );
+  set('pdv_products', products);
+  emitDataUpdated('pdv_products');
+}
+
+function setLocalStock(productId: string, value: number) {
+  const products = get<Product>('pdv_products').map(p => p.id === productId ? { ...p, stock: roundQty(value) } : p);
+  set('pdv_products', products);
+  emitDataUpdated('pdv_products');
+}
+
+/**
+ * Registros antigos que só existem neste computador (não chegaram ao servidor
+ * na versão anterior) e voltam a ser usados: são enviados antes da operação
+ * que depende deles.
+ */
+function ensureProductOnServer(productId: string) {
+  if (!isLocalOnly('products', productId)) return;
+  const product = getProducts().find(p => p.id === productId);
+  if (!product) return;
+  enqueue({ type: 'product.create', product, initialStock: product.stock });
+  removeLocalOnly('products', [productId]);
+}
+
+function ensureCustomerOnServer(customerId: string | undefined) {
+  if (!customerId || !isLocalOnly('customers', customerId)) return;
+  const customer = get<Customer>('pdv_customers').find(c => c.id === customerId);
+  if (!customer) return;
+  enqueue({ type: 'customer.create', customer });
+  removeLocalOnly('customers', [customerId]);
+}
+
 // ---- Produtos ----
 export function getProducts(): Product[] {
   const products = get<Product>('pdv_products');
@@ -82,8 +157,10 @@ export function getProducts(): Product[] {
 export function saveProduct(p: Omit<Product, 'id' | 'createdAt'>): Product {
   const products = getProducts();
   const isActive = p.isActive ?? (p.status ? p.status !== 'inactive' : true);
+  const initialStock = roundQty(p.stock || 0);
   const product: Product = {
     ...p,
+    stock: initialStock,
     isActive,
     status: isActive ? 'active' : 'inactive',
     id: genId(),
@@ -93,7 +170,19 @@ export function saveProduct(p: Omit<Product, 'id' | 'createdAt'>): Product {
   set('pdv_products', products);
   setProductActiveState(product.id, isActive);
   emitDataUpdated('pdv_products');
-  saveProductToSupabase(product).catch(err => console.error('[Sync] saveProduct:', err));
+
+  // O produto chega ao servidor com estoque zero; o estoque inicial vira uma
+  // movimentação, para o histórico do produto fechar com o saldo.
+  enqueue({ type: 'product.create', product: { ...product, stock: 0 }, initialStock: 0 });
+  if (initialStock !== 0) {
+    queueStockMovement({
+      productId: product.id,
+      mode: 'delta',
+      quantity: initialStock,
+      origin: 'inicial',
+      reason: 'Estoque inicial',
+    });
+  }
   return product;
 }
 /**
@@ -129,61 +218,171 @@ export function generateProductCode(products: Product[] = getProducts()): string
   return Date.now().toString();
 }
 
-export function updateProduct(id: string, updates: Partial<Product>) {
-  const products = getProducts().map(p => {
-    if (p.id !== id) return p;
-    const merged = { ...p, ...updates };
-    const isActive = updates.isActive ?? (updates.status ? updates.status !== 'inactive' : (merged.isActive ?? true));
-    return {
-      ...merged,
-      isActive,
-      status: isActive ? 'active' : 'inactive',
-    };
-  });
-  set('pdv_products', products);
-  const updated = products.find(p => p.id === id);
-  if (updated) {
-    setProductActiveState(id, updated.isActive !== false);
+/**
+ * Atualiza o cadastro do produto. O estoque não é mais enviado pronto: se
+ * `updates.stock` for diferente do atual, vira um inventário (movimentação
+ * registrada com o motivo).
+ */
+export function updateProduct(id: string, updates: Partial<Product>, stockReason = 'Ajuste na edição do produto') {
+  const { stock: newStock, ...fields } = updates;
+  const current = getProducts().find(p => p.id === id);
+
+  if (Object.keys(fields).length > 0) {
+    const products = getProducts().map(p => {
+      if (p.id !== id) return p;
+      const merged = { ...p, ...fields };
+      const isActive = fields.isActive ?? (fields.status ? fields.status !== 'inactive' : (merged.isActive ?? true));
+      return {
+        ...merged,
+        isActive,
+        status: isActive ? 'active' : 'inactive',
+      } as Product;
+    });
+    set('pdv_products', products);
+    const updated = products.find(p => p.id === id);
+    if (updated) {
+      setProductActiveState(id, updated.isActive !== false);
+    }
+    emitDataUpdated('pdv_products');
+    if (current) {
+      ensureProductOnServer(id);
+      enqueue({ type: 'product.update', productId: id, updates: fields });
+    }
   }
-  emitDataUpdated('pdv_products');
-  updateProductInSupabase(id, updates).catch(err => console.error('[Sync] updateProduct:', err));
+
+  if (current && newStock !== undefined && roundQty(newStock) !== roundQty(current.stock)) {
+    registerStockMovement({ productId: id, kind: 'inventario', quantity: newStock, reason: stockReason });
+  }
 }
 export function deleteProduct(id: string) {
   set('pdv_products', getProducts().filter(p => p.id !== id));
   removeProductActiveState(id);
   emitDataUpdated('pdv_products');
-  deleteProductFromSupabase(id).catch(err => console.error('[Sync] deleteProduct:', err));
+  if (isLocalOnly('products', id)) {
+    removeLocalOnly('products', [id]);
+  } else {
+    enqueue({ type: 'product.delete', productId: id });
+  }
+}
+
+// ---- Movimentações de estoque ----
+
+export type StockMovementKind = 'entrada' | 'saida' | 'inventario';
+
+function queueStockMovement(input: Omit<StockMovement, 'id' | 'createdAt'>): StockMovement {
+  ensureProductOnServer(input.productId);
+  const movement: StockMovement = { ...input, id: genId(), createdAt: new Date().toISOString() };
+  const effects: OutboxEffects = movement.mode === 'set'
+    ? { stockSet: { productId: movement.productId, value: movement.quantity } }
+    : { stockDeltas: { [movement.productId]: movement.quantity } };
+  enqueue({ type: 'stock.movement', movement }, effects);
+  return movement;
+}
+
+/**
+ * Entrada, saída (perda, quebra, consumo) ou inventário de um produto.
+ * O estoque deste computador muda na hora; o servidor recalcula o saldo.
+ */
+export function registerStockMovement(input: {
+  productId: string;
+  kind: StockMovementKind;
+  quantity: number;
+  reason?: string;
+}): StockMovement | null {
+  const product = getProducts().find(p => p.id === input.productId);
+  if (!product) return null;
+  ensureProductOnServer(product.id);
+  const quantity = roundQty(Math.abs(input.quantity));
+
+  if (input.kind === 'inventario') {
+    setLocalStock(product.id, quantity);
+    return queueStockMovement({ productId: product.id, mode: 'set', quantity, origin: 'inventario', reason: input.reason });
+  }
+
+  const delta = input.kind === 'saida' ? -quantity : quantity;
+  if (delta === 0) return null;
+  applyLocalStockDeltas({ [product.id]: delta });
+  const movement = queueStockMovement({
+    productId: product.id,
+    mode: 'delta',
+    quantity: delta,
+    origin: input.kind as StockMovementOrigin,
+    reason: input.reason,
+  });
+
+  if (input.kind === 'entrada') {
+    const entries = getStockEntries();
+    entries.push({ id: movement.id, productId: product.id, quantity, createdAt: movement.createdAt });
+    set('pdv_stock_entries', entries);
+  }
+  return movement;
+}
+
+/** Movimentações deste computador que ainda não chegaram ao servidor. */
+export function getPendingStockMovements(productId: string): StockMovement[] {
+  return getPendingEntries()
+    .filter(e => e.op.type === 'stock.movement' && e.op.movement.productId === productId)
+    .map(e => (e.op as { movement: StockMovement }).movement);
 }
 
 // ---- Vendas ----
-export function getSales(): Sale[] { return get<Sale>('pdv_sales'); }
-export function saveSale(s: Omit<Sale, 'id' | 'createdAt'> & { createdAt?: string }): Sale {
-  const sales = getSales();
-  const sale: Sale = { ...s, id: genId(), createdAt: s.createdAt || new Date().toISOString() };
+
+function getStoredSales(): Sale[] { return get<Sale>('pdv_sales'); }
+
+export function isSaleCancelled(sale: Sale): boolean {
+  return sale.status === 'cancelled';
+}
+
+/** Vendas válidas (sem as canceladas). Use para totais, caixa e relatórios. */
+export function getSales(): Sale[] { return getStoredSales().filter(s => !isSaleCancelled(s)); }
+
+/** Todas as vendas, inclusive canceladas (para históricos). */
+export function getAllSales(): Sale[] { return getStoredSales(); }
+
+function insertSale(sale: Sale) {
+  ensureCustomerOnServer(sale.customerId);
+  if (!sale.isDebtPayment) sale.items?.forEach(item => ensureProductOnServer(item.productId));
+
+  const sales = getStoredSales();
   sales.push(sale);
   set('pdv_sales', sales);
-  // Baixa de estoque
-  if (!s.isDebtPayment) {
-    s.items.forEach(item => {
-      const products = getProducts();
-      const product = products.find(p => p.id === item.productId);
-      if (product) {
-        updateProduct(product.id, { stock: Math.max(0, product.stock - item.quantity) });
-      }
-    });
+
+  const stockDeltas = sale.isDebtPayment ? {} : itemStockDeltas(sale.items, -1);
+  applyLocalStockDeltas(stockDeltas);
+
+  const debtDeltas: Record<string, number> = {};
+  if (sale.customerId && !sale.isDebtPayment) {
+    debtDeltas[sale.customerId] = getEffectiveFiadoAmount(sale);
   }
-  saveSaleToSupabase(sale).catch(err => console.error('[Sync] saveSale:', err));
+  enqueue({ type: 'sale.finalize', sale, applyStock: true }, { stockDeltas, debtDeltas });
+  emitDataUpdated('pdv_sales');
+}
+
+export function saveSale(s: Omit<Sale, 'id' | 'createdAt'> & { createdAt?: string }): Sale {
+  const sale: Sale = { ...s, id: genId(), createdAt: s.createdAt || new Date().toISOString(), status: 'completed' };
+  insertSale(sale);
   return sale;
 }
 
+function isDebtPaymentRecord(sale: Sale): boolean {
+  if (sale.isDebtPayment) return true;
+  const payments = sale.payments ?? [];
+  const hasFiado = payments.some(p => p.method === 'fiado') || (sale.fiadoAmount || 0) > 0 || sale.paymentMethod === 'fiado';
+  return !hasFiado && (sale.items?.length ?? 0) === 0 && !!sale.customerId && sale.total > 0;
+}
+
 function findDebtPaymentForSale(sale: Sale): DebtPayment | undefined {
-  if (!sale.isDebtPayment || !sale.customerId) return undefined;
+  if (!sale.customerId) return undefined;
+  const all = getStoredDebtPayments().filter(p => !p.cancelledAt);
+
+  const linked = all.find(p => p.saleId === sale.id);
+  if (linked) return linked;
 
   const paymentMethod = sale.payments?.[0]?.method || sale.paymentMethod;
   const saleTime = new Date(sale.createdAt).getTime();
   if (!Number.isFinite(saleTime)) return undefined;
 
-  const candidates = getDebtPayments().filter(payment => {
+  const candidates = all.filter(payment => {
     if (payment.customerId !== sale.customerId) return false;
     if (Math.abs(payment.amount - sale.total) >= 0.01) return false;
     if ((payment.paymentMethod || 'dinheiro') !== paymentMethod) return false;
@@ -206,49 +405,46 @@ function findDebtPaymentForSale(sale: Sale): DebtPayment | undefined {
     })[0];
 }
 
-export function deleteSale(saleId: string): boolean {
-  const sales = getSales();
+/**
+ * Cancela a venda (não apaga): guarda o motivo, devolve o estoque e, se for
+ * recebimento de fiado, cancela o pagamento. A venda continua no histórico.
+ */
+export function cancelSale(saleId: string, reason: string): boolean {
+  const sales = getStoredSales();
   const sale = sales.find(s => s.id === saleId);
-  if (!sale) return false;
+  if (!sale || isSaleCancelled(sale)) return false;
 
-  const linkedDebtPayment = findDebtPaymentForSale(sale);
+  const cancelledAt = new Date().toISOString();
+  const trimmedReason = reason.trim();
+  const stockDeltas: Record<string, number> = {};
+  const debtDeltas: Record<string, number> = {};
+  let debtPaymentId: string | undefined;
 
-  // Reverte estoque baseado na versão efetiva mais recente da venda.
-  if (!sale.isDebtPayment) {
-    const effectiveItems = getLatestSaleItems(sale);
-    effectiveItems.forEach(item => {
-      const product = getProducts().find(p => p.id === item.productId);
-      if (product) {
-        updateProduct(product.id, { stock: product.stock + item.quantity });
-      }
-    });
+  if (isDebtPaymentRecord(sale)) {
+    const payment = findDebtPaymentForSale(sale);
+    if (payment) {
+      debtPaymentId = payment.id;
+      debtDeltas[payment.customerId] = payment.amount;
+      set('pdv_debt_payments', getStoredDebtPayments().map(p => p.id === payment.id ? { ...p, cancelledAt } : p));
+      emitDataUpdated('pdv_debt_payments');
+    }
+  } else {
+    Object.assign(stockDeltas, itemStockDeltas(getLatestSaleItems(sale), 1));
+    if (sale.customerId) debtDeltas[sale.customerId] = -getEffectiveFiadoAmount(sale);
   }
 
-  markSalePendingDeletion(saleId);
-  set('pdv_sales', sales.filter(s => s.id !== saleId));
+  set('pdv_sales', sales.map(s => s.id === saleId
+    ? { ...s, status: 'cancelled' as const, cancelledAt, cancelReason: trimmedReason }
+    : s));
+  applyLocalStockDeltas(stockDeltas);
+
+  // Venda antiga que nunca chegou ao servidor: o cancelamento vai junto quando
+  // ela for enviada pela revisão de pendências.
+  if (!isLocalOnly('sales', saleId)) {
+    enqueue({ type: 'sale.cancel', saleId, reason: trimmedReason, cancelledAt, debtPaymentId }, { stockDeltas, debtDeltas });
+  }
+
   emitDataUpdated('pdv_sales');
-  deleteSaleFromSupabase(saleId)
-    .then((deleted) => {
-      if (deleted) {
-        clearPendingSaleDeletion(saleId);
-      }
-    })
-    .catch(err => console.error('[Sync] deleteSale:', err));
-
-  const adjustments = getSaleAdjustments();
-  const hasAdjustments = adjustments.some(a => a.saleId === saleId);
-  if (hasAdjustments) {
-    set('pdv_sale_adjustments', adjustments.filter(a => a.saleId !== saleId));
-    emitDataUpdated('pdv_sale_adjustments');
-  }
-
-  if (linkedDebtPayment) {
-    const remainingPayments = getDebtPayments().filter(payment => payment.id !== linkedDebtPayment.id);
-    set('pdv_debt_payments', remainingPayments);
-    emitDataUpdated('pdv_debt_payments');
-    deleteDebtPaymentFromSupabase(linkedDebtPayment.id).catch(err => console.error('[Sync] deleteDebtPayment:', err));
-  }
-
   emitDataUpdated('pdv_products');
   emitDataUpdated('pdv_cash_registers');
   return true;
@@ -265,28 +461,43 @@ export function saveCustomer(c: Omit<Customer, 'id' | 'createdAt'>): Customer {
   const customer: Customer = { ...c, id: genId(), createdAt: new Date().toISOString() };
   customers.push(customer);
   set('pdv_customers', customers);
-  saveCustomerToSupabase(customer).catch(err => console.error('[Sync] saveCustomer:', err));
+  emitDataUpdated('pdv_customers');
+  enqueue({ type: 'customer.create', customer });
   return customer;
 }
 export function updateCustomer(id: string, updates: Partial<Customer>) {
   const customers = getCustomers().map(c => c.id === id ? { ...c, ...updates } : c);
   set('pdv_customers', customers);
   emitDataUpdated('pdv_customers');
-  updateCustomerInSupabase(id, updates).catch(err => console.error('[Sync] updateCustomer:', err));
+  if (isLocalOnly('customers', id)) {
+    // Envia o cadastro completo, já com a alteração.
+    ensureCustomerOnServer(id);
+  } else {
+    enqueue({ type: 'customer.update', customerId: id, updates });
+  }
 }
 
 // ---- Pagamentos de dívida ----
-export function getDebtPayments(): DebtPayment[] { return get<DebtPayment>('pdv_debt_payments'); }
+function getStoredDebtPayments(): DebtPayment[] { return get<DebtPayment>('pdv_debt_payments'); }
+
+/** Recebimentos válidos (sem os cancelados). */
+export function getDebtPayments(): DebtPayment[] { return getStoredDebtPayments().filter(p => !p.cancelledAt); }
+
 export function saveDebtPayment(dp: Omit<DebtPayment, 'id' | 'createdAt'>): DebtPayment {
-  const payments = getDebtPayments();
-  const payment: DebtPayment = { ...dp, id: genId(), createdAt: new Date().toISOString() };
+  ensureCustomerOnServer(dp.customerId);
+  const mirrorSaleId = genId();
+  const payment: DebtPayment = { ...dp, id: genId(), createdAt: new Date().toISOString(), saleId: mirrorSaleId };
+  const payments = getStoredDebtPayments();
   payments.push(payment);
   set('pdv_debt_payments', payments);
+  emitDataUpdated('pdv_debt_payments');
+  enqueue({ type: 'debt_payment.create', payment }, { debtDeltas: { [payment.customerId]: -payment.amount } });
 
   // Registra o recebimento na lista de vendas do dia para o caixa bater.
   const customer = getCustomers().find(c => c.id === dp.customerId);
   const paymentMethod = dp.paymentMethod || 'dinheiro';
-  saveSale({
+  insertSale({
+    id: mirrorSaleId,
     items: [],
     total: dp.amount,
     payments: [{ method: paymentMethod, amount: dp.amount }],
@@ -296,67 +507,76 @@ export function saveDebtPayment(dp: Omit<DebtPayment, 'id' | 'createdAt'>): Debt
     fiadoAmount: 0,
     isDebtPayment: true,
     createdAt: payment.createdAt,
+    status: 'completed',
   });
 
-  saveDebtPaymentToSupabase(payment).catch(err => console.error('[Sync] saveDebtPayment:', err));
   return payment;
 }
 
 // ---- Entradas de estoque ----
 export function getStockEntries(): StockEntry[] { return get<StockEntry>('pdv_stock_entries'); }
-export function saveStockEntry(se: Omit<StockEntry, 'id' | 'createdAt'>): StockEntry {
-  const entries = getStockEntries();
-  const entry: StockEntry = { ...se, id: genId(), createdAt: new Date().toISOString() };
-  entries.push(entry);
-  set('pdv_stock_entries', entries);
-  const product = getProducts().find(p => p.id === se.productId);
-  if (product) {
-    updateProduct(product.id, { stock: product.stock + se.quantity });
-  }
-  saveStockEntryToSupabase(entry).catch(err => console.error('[Sync] saveStockEntry:', err));
-  return entry;
+export function saveStockEntry(se: Omit<StockEntry, 'id' | 'createdAt'>): StockEntry | null {
+  const movement = registerStockMovement({ productId: se.productId, kind: 'entrada', quantity: se.quantity });
+  return movement ? { id: movement.id, productId: se.productId, quantity: se.quantity, createdAt: movement.createdAt } : null;
 }
 
 // ---- Ajustes de venda ----
+
+/** Índice de ajustes por venda (mais recente primeiro), refeito só quando os dados mudam. */
+let adjustmentIndex: { raw: string | null; bySale: Map<string, SaleAdjustment[]> } = { raw: null, bySale: new Map() };
+
+function getAdjustmentIndex(): Map<string, SaleAdjustment[]> {
+  const raw = storage.getItem('pdv_sale_adjustments');
+  if (adjustmentIndex.raw === raw && raw !== null) return adjustmentIndex.bySale;
+  const bySale = new Map<string, SaleAdjustment[]>();
+  for (const adjustment of get<SaleAdjustment>('pdv_sale_adjustments')) {
+    const list = bySale.get(adjustment.saleId);
+    if (list) list.push(adjustment);
+    else bySale.set(adjustment.saleId, [adjustment]);
+  }
+  for (const list of bySale.values()) {
+    list.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+  }
+  adjustmentIndex = { raw, bySale };
+  return bySale;
+}
+
+function getLatestAdjustment(saleId: string): SaleAdjustment | undefined {
+  return getAdjustmentIndex().get(saleId)?.[0];
+}
+
 export function getSaleAdjustments(): SaleAdjustment[] { return get<SaleAdjustment>('pdv_sale_adjustments'); }
 export function getAdjustmentsForSale(saleId: string): SaleAdjustment[] {
-  return getSaleAdjustments().filter(a => a.saleId === saleId);
+  return getAdjustmentIndex().get(saleId)?.slice() ?? [];
 }
 export function saveSaleAdjustment(adj: Omit<SaleAdjustment, 'id' | 'createdAt'>): SaleAdjustment {
+  const sale = getStoredSales().find(s => s.id === adj.saleId);
+  if (sale && !isLocalOnly('sales', sale.id)) adj.items.forEach(item => ensureProductOnServer(item.productId));
+  const lastItems = sale ? getLatestSaleItems(sale) : [];
+  const previousFiado = sale ? getEffectiveFiadoAmount(sale) : 0;
+
   const adjustments = getSaleAdjustments();
   const adjustment: SaleAdjustment = { ...adj, id: genId(), createdAt: new Date().toISOString() };
   adjustments.push(adjustment);
   set('pdv_sale_adjustments', adjustments);
-  saveSaleAdjustmentToSupabase(adjustment).catch(err => console.error('[Sync] saveSaleAdjustment:', err));
 
-  // Get original sale to compute item diffs
-  const sale = getSales().find(s => s.id === adj.saleId);
-  if (sale) {
-    const lastItems = getLatestSaleItems(sale);
-    // Stock adjustments: compare old items vs new items
-    adj.items.forEach(newItem => {
-      const oldItem = lastItems.find(i => i.productId === newItem.productId);
-      const oldQty = oldItem ? oldItem.quantity : 0;
-      const diff = newItem.quantity - oldQty;
-      if (diff !== 0) {
-        // diff > 0 means more sold, reduce stock; diff < 0 means returned, increase stock
-        const product = getProducts().find(p => p.id === newItem.productId);
-        if (product) {
-          updateProduct(product.id, { stock: Math.max(0, product.stock - diff) });
-        }
-      }
-    });
-    // Items removed entirely
-    lastItems.forEach(oldItem => {
-      if (!adj.items.find(i => i.productId === oldItem.productId)) {
-        const product = getProducts().find(p => p.id === oldItem.productId);
-        if (product) {
-          updateProduct(product.id, { stock: product.stock + oldItem.quantity });
-        }
-      }
-    });
+  const stockDeltas: Record<string, number> = {};
+  const debtDeltas: Record<string, number> = {};
+  if (sale && !sale.isDebtPayment) {
+    // Devolve os itens anteriores e baixa os novos: o estoque muda só pela diferença.
+    const before = itemStockDeltas(lastItems, 1);
+    const after = itemStockDeltas(getLatestSaleItems(sale), -1);
+    for (const [productId, delta] of [...Object.entries(before), ...Object.entries(after)]) {
+      stockDeltas[productId] = roundQty((stockDeltas[productId] ?? 0) + delta);
+    }
+    applyLocalStockDeltas(stockDeltas);
+    if (sale.customerId) debtDeltas[sale.customerId] = getEffectiveFiadoAmount(sale) - previousFiado;
   }
 
+  if (!isLocalOnly('sales', adj.saleId)) {
+    enqueue({ type: 'sale.adjust', adjustment, applyStock: true }, { stockDeltas, debtDeltas });
+  }
+  emitDataUpdated('pdv_sale_adjustments');
   return adjustment;
 }
 
@@ -364,9 +584,8 @@ type SaleItem = Sale['items'][number];
 
 /** Get the effective items for a sale considering its latest adjustment */
 export function getLatestSaleItems(sale: Sale): SaleItem[] {
-  const adjustments = getAdjustmentsForSale(sale.id);
-  if (adjustments.length === 0) return sale.items ?? [];
-  const latest = adjustments.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())[0];
+  const latest = getLatestAdjustment(sale.id);
+  if (!latest) return sale.items ?? [];
   const adjustmentItems = latest.items ?? [];
   // Ajuste sem itens no remoto não deve apagar os itens originais da venda.
   if (adjustmentItems.length === 0) return sale.items ?? [];
@@ -395,10 +614,8 @@ export { repairLocalSalesMissingItems };
 
 /** Get the effective total for a sale considering adjustments */
 export function getEffectiveSaleTotal(sale: Sale): number {
-  const adjustments = getAdjustmentsForSale(sale.id);
-  if (adjustments.length === 0) return sale.total;
-  const latest = adjustments.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())[0];
-  return latest.newTotal;
+  const latest = getLatestAdjustment(sale.id);
+  return latest ? latest.newTotal : sale.total;
 }
 
 /** Get effective payments for a sale considering latest adjustment */
@@ -407,12 +624,9 @@ export function getEffectiveSalePayments(sale: Sale): PaymentEntry[] {
     ? sale.payments
     : [{ method: sale.paymentMethod, amount: sale.total }];
 
-  const adjustments = getAdjustmentsForSale(sale.id)
-    .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+  const latest = getLatestAdjustment(sale.id);
+  if (!latest) return basePayments;
 
-  if (adjustments.length === 0) return basePayments;
-
-  const latest = adjustments[0];
   const adjustedTotal = latest.payments.reduce((acc, p) => acc + p.amount, 0);
 
   // Formato novo: payments do ajuste representam o pagamento final da venda.
@@ -437,12 +651,9 @@ function getBaseFiadoAmount(sale: Sale): number {
 
 function getEffectiveFiadoAmount(sale: Sale): number {
   const baseFiado = getBaseFiadoAmount(sale);
-  const adjustments = getAdjustmentsForSale(sale.id)
-    .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+  const latest = getLatestAdjustment(sale.id);
+  if (!latest) return baseFiado;
 
-  if (adjustments.length === 0) return baseFiado;
-
-  const latest = adjustments[0];
   const adjustmentTotal = latest.payments.reduce((acc, p) => acc + p.amount, 0);
   const adjustmentFiado = latest.payments
     .filter(p => p.method === 'fiado')
@@ -462,13 +673,170 @@ function getEffectiveFiadoAmount(sale: Sale): number {
   return Math.max(0, +(baseFiado + deltaFiado).toFixed(2));
 }
 
-// ---- Utilitários de relatório ----
-export function getCustomerDebt(customerId: string): number {
+// ---- Registros que só existem neste computador ----
+
+export interface LocalOnlySummary {
+  products: Product[];
+  customers: Customer[];
+  sales: Sale[];
+  debtPayments: DebtPayment[];
+  adjustments: SaleAdjustment[];
+  total: number;
+}
+
+/** Registros antigos que nunca chegaram ao servidor (ou foram apagados lá pela versão anterior). */
+export function getLocalOnlySummary(): LocalOnlySummary {
+  const ids = getLocalOnly();
+  const pick = <T extends { id: string }>(list: T[], wanted: string[]) => {
+    const set = new Set(wanted);
+    return list.filter(item => set.has(item.id));
+  };
+  const summary = {
+    products: pick(get<Product>('pdv_products'), ids.products),
+    customers: pick(get<Customer>('pdv_customers'), ids.customers),
+    sales: pick(getStoredSales(), ids.sales).sort((a, b) => a.createdAt.localeCompare(b.createdAt)),
+    debtPayments: pick(getStoredDebtPayments(), ids.debtPayments),
+    adjustments: pick(getSaleAdjustments(), ids.adjustments).sort((a, b) => a.createdAt.localeCompare(b.createdAt)),
+  };
+  return {
+    ...summary,
+    total: summary.products.length + summary.customers.length + summary.sales.length
+      + summary.debtPayments.length + summary.adjustments.length,
+  };
+}
+
+/**
+ * Envia ao servidor todos os registros que só existem aqui, na ordem certa
+ * (cadastros antes das vendas). O estoque já foi descontado pela versão
+ * anterior, então vendas e edições antigas não mexem no estoque do servidor.
+ */
+export function sendLocalOnlyRecords() {
+  const summary = getLocalOnlySummary();
+  const ids = getLocalOnly();
+  // Primeiro tira da lista "só local" (que já somava esses registros na
+  // dívida); a partir daqui o efeito na dívida vem pela fila.
+  removeLocalOnly('products', ids.products);
+  removeLocalOnly('customers', ids.customers);
+  removeLocalOnly('sales', ids.sales);
+  removeLocalOnly('adjustments', ids.adjustments);
+  removeLocalOnly('debtPayments', ids.debtPayments);
+
+  for (const product of summary.products) {
+    enqueue({ type: 'product.create', product, initialStock: product.stock });
+  }
+  for (const customer of summary.customers) {
+    enqueue({ type: 'customer.create', customer });
+  }
+  for (const sale of summary.sales) {
+    const cancelled = isSaleCancelled(sale);
+    const debtDeltas: Record<string, number> = {};
+    if (sale.customerId && !sale.isDebtPayment && !cancelled) {
+      debtDeltas[sale.customerId] = getEffectiveFiadoAmount(sale);
+    }
+    enqueue({ type: 'sale.finalize', sale: { ...sale, status: 'completed' }, applyStock: false }, { debtDeltas });
+    if (cancelled) {
+      enqueue({
+        type: 'sale.cancel',
+        saleId: sale.id,
+        reason: sale.cancelReason || 'Cancelada antes do envio',
+        cancelledAt: sale.cancelledAt || new Date().toISOString(),
+      });
+    }
+  }
+  for (const adjustment of summary.adjustments) {
+    enqueue({ type: 'sale.adjust', adjustment, applyStock: false });
+  }
+  for (const payment of summary.debtPayments) {
+    enqueue(
+      { type: 'debt_payment.create', payment },
+      payment.cancelledAt ? {} : { debtDeltas: { [payment.customerId]: -payment.amount } },
+    );
+  }
+}
+
+/** Remove deste computador os registros que só existem aqui. */
+export function discardLocalOnlyRecords() {
+  const ids = getLocalOnly();
+  const without = <T extends { id: string }>(list: T[], wanted: string[]) => {
+    const remove = new Set(wanted);
+    return list.filter(item => !remove.has(item.id));
+  };
+  if (ids.products.length) set('pdv_products', without(get<Product>('pdv_products'), ids.products));
+  if (ids.customers.length) set('pdv_customers', without(get<Customer>('pdv_customers'), ids.customers));
+  if (ids.sales.length) set('pdv_sales', without(getStoredSales(), ids.sales));
+  if (ids.adjustments.length) set('pdv_sale_adjustments', without(getSaleAdjustments(), ids.adjustments));
+  if (ids.debtPayments.length) set('pdv_debt_payments', without(getStoredDebtPayments(), ids.debtPayments));
+  removeLocalOnly('products', ids.products);
+  removeLocalOnly('customers', ids.customers);
+  removeLocalOnly('sales', ids.sales);
+  removeLocalOnly('adjustments', ids.adjustments);
+  removeLocalOnly('debtPayments', ids.debtPayments);
+  ['pdv_products', 'pdv_customers', 'pdv_sales', 'pdv_sale_adjustments', 'pdv_debt_payments'].forEach(emitDataUpdated);
+}
+
+// ---- Dívida dos clientes ----
+
+/** Dívida calculada só com os dados deste computador. */
+export function computeLocalCustomerDebt(customerId: string): number {
   const sales = getSales().filter(s => s.customerId === customerId && !s.isDebtPayment);
   const totalFiado = sales.reduce((acc, s) => acc + getEffectiveFiadoAmount(s), 0);
   const payments = getDebtPayments().filter(p => p.customerId === customerId);
   const totalPayments = payments.reduce((acc, p) => acc + p.amount, 0);
   return Math.max(0, +(totalFiado - totalPayments).toFixed(2));
+}
+
+let debtOverlayCache: { parts: unknown[]; deltas: Record<string, number> } | null = null;
+
+/**
+ * O que ainda não está na dívida calculada pelo servidor: operações na fila
+ * (ou enviadas depois do cálculo) e registros antigos que só existem aqui.
+ */
+function getDebtOverlay(fetchedFrom: number): Record<string, number> {
+  // Refaz a conta só quando algum dos dados usados muda.
+  const parts: unknown[] = [
+    fetchedFrom,
+    storage.getItem('pdv_outbox'),
+    storage.getItem('pdv_outbox_done'),
+    storage.getItem('pdv_sync_state'),
+    storage.getItem('pdv_sales'),
+    storage.getItem('pdv_debt_payments'),
+    storage.getItem('pdv_sale_adjustments'),
+  ];
+  if (debtOverlayCache && debtOverlayCache.parts.every((part, i) => part === parts[i])) {
+    return debtOverlayCache.deltas;
+  }
+
+  const deltas = sumDebtDeltas(collectOverlayEntries(fetchedFrom));
+  const localOnly = getLocalOnly();
+  if (localOnly.sales.length > 0) {
+    const ids = new Set(localOnly.sales);
+    for (const sale of getSales()) {
+      if (!ids.has(sale.id) || !sale.customerId || sale.isDebtPayment) continue;
+      deltas[sale.customerId] = (deltas[sale.customerId] ?? 0) + getEffectiveFiadoAmount(sale);
+    }
+  }
+  if (localOnly.debtPayments.length > 0) {
+    const ids = new Set(localOnly.debtPayments);
+    for (const payment of getDebtPayments()) {
+      if (!ids.has(payment.id)) continue;
+      deltas[payment.customerId] = (deltas[payment.customerId] ?? 0) - payment.amount;
+    }
+  }
+
+  debtOverlayCache = { parts, deltas };
+  return deltas;
+}
+
+/**
+ * Dívida do cliente. Com internet, vem do servidor (todas as vendas da loja,
+ * de todos os computadores) somada ao que este computador ainda não enviou.
+ * Sem cálculo do servidor, usa só os dados locais.
+ */
+export function getCustomerDebt(customerId: string): number {
+  const snapshot = getDebtSnapshot();
+  if (!snapshot) return computeLocalCustomerDebt(customerId);
+  const overlay = getDebtOverlay(snapshot.fetchedFrom);
+  return Math.max(0, round2((snapshot.debts[customerId] ?? 0) + (overlay[customerId] ?? 0)));
 }
 
 export function getSalesByDateRange(start: Date, end: Date): Sale[] {
@@ -479,18 +847,6 @@ export function getSalesByDateRange(start: Date, end: Date): Sale[] {
 }
 
 // ---- Caixa ----
-function getOne<T>(key: string): T | null {
-  try {
-    const data = storage.getItem(key);
-    if (!data) return null;
-
-    const parsed = JSON.parse(data);
-    return parsed && typeof parsed === 'object' ? parsed as T : null;
-  } catch {
-    return null;
-  }
-}
-
 export function getCashRegisters(): CashRegister[] { return get<CashRegister>('pdv_cash_registers'); }
 
 export function getOpenCashRegister(): CashRegister | null {
@@ -518,19 +874,14 @@ export function openCashRegister(openingAmount: number): CashRegister {
   set('pdv_cash_registers', registers);
   storage.removeItem('pdv_cash_just_closed_at');
   emitDataUpdated('pdv_cash_registers');
-  openCashRegisterInSupabase(register.openingAmount, register.id).catch(err => console.error('[Sync] openCashRegister:', err));
+  enqueue({ type: 'cash.open', register });
   return register;
 }
 
-export function closeCashRegister(closingAmount: number): CashRegister {
-  const register = getOpenCashRegister();
-  if (!register) throw new Error('Nenhum caixa aberto');
-
-  // Calculate totals from sales made during this register session
-  const sales = getSales().filter(s => {
-    const d = new Date(s.createdAt);
-    return d >= new Date(register.openedAt);
-  }).filter(s => getEffectiveSaleTotal(s) > 0.01);
+function computeRegisterTotals(register: CashRegister) {
+  const sales = getSales()
+    .filter(s => new Date(s.createdAt) >= new Date(register.openedAt))
+    .filter(s => getEffectiveSaleTotal(s) > 0.01);
 
   let totalDinheiro = 0, totalPix = 0, totalCartao = 0, totalFiado = 0;
   sales.forEach(s => {
@@ -543,7 +894,27 @@ export function closeCashRegister(closingAmount: number): CashRegister {
   });
 
   const totalSales = sales.filter(s => !s.isDebtPayment).reduce((a, s) => a + getEffectiveSaleTotal(s), 0);
-  const expectedAmount = +(register.openingAmount + totalDinheiro).toFixed(2);
+  const cancelled = getAllSales().filter(s =>
+    isSaleCancelled(s) && !s.isDebtPayment && new Date(s.createdAt) >= new Date(register.openedAt)
+  );
+  return {
+    totalSales,
+    totalDinheiro,
+    totalPix,
+    totalCartao,
+    totalFiado,
+    salesCount: sales.filter(s => !s.isDebtPayment).length,
+    cancelledCount: cancelled.length,
+    cancelledTotal: cancelled.reduce((a, s) => a + getEffectiveSaleTotal(s), 0),
+  };
+}
+
+export function closeCashRegister(closingAmount: number): CashRegister {
+  const register = getOpenCashRegister();
+  if (!register) throw new Error('Nenhum caixa aberto');
+
+  const totals = computeRegisterTotals(register);
+  const expectedAmount = +(register.openingAmount + totals.totalDinheiro).toFixed(2);
   const difference = +(closingAmount - expectedAmount).toFixed(2);
 
   const updated: CashRegister = {
@@ -552,12 +923,12 @@ export function closeCashRegister(closingAmount: number): CashRegister {
     closingAmount,
     expectedAmount,
     difference,
-    totalSales,
-    totalDinheiro,
-    totalPix,
-    totalCartao,
-    totalFiado,
-    salesCount: sales.filter(s => !s.isDebtPayment).length,
+    totalSales: totals.totalSales,
+    totalDinheiro: totals.totalDinheiro,
+    totalPix: totals.totalPix,
+    totalCartao: totals.totalCartao,
+    totalFiado: totals.totalFiado,
+    salesCount: totals.salesCount,
     status: 'closed',
   };
 
@@ -565,7 +936,8 @@ export function closeCashRegister(closingAmount: number): CashRegister {
   set('pdv_cash_registers', registers);
   storage.setItem('pdv_cash_just_closed_at', Date.now().toString());
   emitDataUpdated('pdv_cash_registers');
-  closeCashRegisterInSupabase(updated.closingAmount || 0).catch(err => console.error('[Sync] closeCashRegister:', err));
+  // Fecha no servidor exatamente este caixa, com os mesmos valores calculados aqui.
+  enqueue({ type: 'cash.close', register: updated });
   return updated;
 }
 
@@ -629,28 +1001,5 @@ export function setBackupOnCloseEnabled(enabled: boolean) {
 export function getOpenRegisterTotals() {
   const register = getOpenCashRegister();
   if (!register) return null;
-
-  const sales = getSales()
-    .filter(s => new Date(s.createdAt) >= new Date(register.openedAt))
-    .filter(s => getEffectiveSaleTotal(s) > 0.01);
-  let totalDinheiro = 0, totalPix = 0, totalCartao = 0, totalFiado = 0;
-  sales.forEach(s => {
-    getEffectiveSalePayments(s).forEach(p => {
-      if (p.method === 'dinheiro') totalDinheiro += p.amount;
-      else if (p.method === 'pix') totalPix += p.amount;
-      else if (p.method === 'cartao_credito' || p.method === 'cartao_debito') totalCartao += p.amount;
-      else if (p.method === 'fiado') totalFiado += p.amount;
-    });
-  });
-
-  const totalSales = sales.filter(s => !s.isDebtPayment).reduce((a, s) => a + getEffectiveSaleTotal(s), 0);
-  return {
-    register,
-    totalSales,
-    totalDinheiro,
-    totalPix,
-    totalCartao,
-    totalFiado,
-    salesCount: sales.filter(s => !s.isDebtPayment).length,
-  };
+  return { register, ...computeRegisterTotals(register) };
 }

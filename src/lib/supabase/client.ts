@@ -1,5 +1,5 @@
 // src/lib/supabase/client.ts
-import { createClient } from '@supabase/supabase-js'
+import { createClient, isAuthRetryableFetchError } from '@supabase/supabase-js'
 
 const SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL || ''
 const SUPABASE_ANON_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY || ''
@@ -33,12 +33,21 @@ supabase.auth.onAuthStateChange(() => {
 // Verificar se Supabase está ativado
 export const isSupabaseEnabled = () => !!SUPABASE_URL && !!SUPABASE_ANON_KEY
 
+/** A última consulta ao servidor de login falhou por falta de conexão. */
+let serverUnreachable = false
+
+export const isServerUnreachable = () => serverUnreachable
+
 // Obter usuário autenticado
 export const getCurrentUser = async () => {
   try {
-    const { data: { user } } = await supabase.auth.getUser()
+    const { data: { user }, error } = await supabase.auth.getUser()
+    serverUnreachable = !!error && (
+      isAuthRetryableFetchError(error) || (typeof navigator !== 'undefined' && navigator.onLine === false)
+    )
     return user
   } catch {
+    serverUnreachable = true
     return null
   }
 }

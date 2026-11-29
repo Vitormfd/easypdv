@@ -3,6 +3,7 @@ import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { ShoppingCart, Package, Users, BarChart3, Menu, X, Trophy, ShoppingBasket, Settings2, Archive, FileText, CalendarClock, LogOut } from 'lucide-react';
 import { getSystemName } from '@/lib/store';
 import { useAuth } from '@/hooks/useAuth';
+import SyncStatus from '@/components/SyncStatus';
 
 const navItems = [
   { to: '/', label: 'Caixa', icon: ShoppingCart },
@@ -47,6 +48,7 @@ export default function Layout({ children }: { children: ReactNode }) {
 
         {/* Desktop nav */}
         <nav className="hidden md:flex items-center gap-1">
+          <SyncStatus />
           {navItems.map(item => {
             const active = location.pathname === item.to;
             return (
@@ -74,6 +76,7 @@ export default function Layout({ children }: { children: ReactNode }) {
 
         {/* Mobile menu button */}
         <div className="md:hidden flex items-center gap-1">
+          <SyncStatus />
           <button onClick={() => navigate('/configuracoes')} className="w-10 h-10 rounded-lg flex items-center justify-center text-muted-foreground hover:bg-muted">
             <Settings2 className="w-5 h-5" />
           </button>

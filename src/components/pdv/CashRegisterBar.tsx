@@ -217,6 +217,12 @@ export default function CashRegisterBar({ refreshKey, onStatusChange, hideValues
                 <span className="text-muted-foreground">Vendas ({totals.salesCount})</span>
                 <span className="font-medium tabular-nums">{formatCurrency(totals.totalSales)}</span>
               </div>
+              {totals.cancelledCount > 0 && (
+                <div className="flex justify-between py-1.5 text-destructive">
+                  <span>Canceladas no turno ({totals.cancelledCount})</span>
+                  <span className="font-medium tabular-nums">{formatCurrency(totals.cancelledTotal)}</span>
+                </div>
+              )}
               <div className="border-t border-border pt-2 space-y-1.5">
                 <div className="flex justify-between text-xs">
                   <span className="text-muted-foreground">Dinheiro</span>

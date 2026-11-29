@@ -38,6 +38,10 @@ export const PERSISTED_KEYS: ReadonlySet<string> = new Set([
   'pdv_purchased_items',
   'pdv_sales_pending_deletions',
   'pdv_product_active_map',
+  'pdv_outbox',
+  'pdv_outbox_done',
+  'pdv_sync_state',
+  'pdv_customer_debts',
 ])
 
 const cache = new Map<string, string>()

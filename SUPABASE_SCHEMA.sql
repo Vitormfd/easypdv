@@ -1,6 +1,10 @@
 -- ============================================================================
 -- SCHEMA SQL SUPABASE - Easy PDV
 -- Tabelas com multi-tenant pronto para SaaS
+--
+-- Este é o schema base. As mudanças posteriores (cancelamento de vendas,
+-- movimentações de estoque, funções pdv_*) estão em supabase/migrations/,
+-- que devem ser aplicadas em ordem depois deste arquivo.
 -- ============================================================================
 
 -- Extensão UUID

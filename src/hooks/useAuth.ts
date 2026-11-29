@@ -23,17 +23,19 @@ export function useAuth() {
         await setStorageOwner(currentUser.id)
       }
       setUser(currentUser)
-      if (currentUser) {
-        await syncWithSupabase({ force: true })
-      }
+      // Os dados locais já estão carregados: a tela abre na hora e a
+      // sincronização segue em segundo plano (na primeira vez pode demorar).
       setLoading(false)
+      if (currentUser) {
+        void syncWithSupabase({ force: true })
+      }
 
       // Subscribe to auth changes
       unsubscribeRef.current = onAuthStateChange(async (authUser) => {
         if (authUser) await setStorageOwner(authUser.id)
         setUser(authUser)
         if (authUser) {
-          await syncWithSupabase()
+          void syncWithSupabase()
         }
       })
     }

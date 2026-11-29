@@ -1,59 +1,74 @@
 // src/lib/supabase/sync.ts
 /**
- * SINCRONIZAÇÃO HÍBRIDA: localStorage + Supabase
- * 
- * Estratégia:
- * - Sempre escreve em localStorage (rápido, offline)
- * - Se Supabase ativado, sincroniza em background
- * - Leitura: localStorage como fonte de verdade (offline-first)
- * - Sincronização: quando online, envia dados para Supabase
+ * SINCRONIZAÇÃO COM O SUPABASE
+ *
+ * Envio: toda gravação vai para a fila (src/lib/outbox.ts), que reenvia até o
+ * servidor confirmar. Cada ciclo começa enviando a fila.
+ *
+ * Download:
+ * - Vendas, recebimentos e edições de venda: só o que mudou desde a última
+ *   vez (por updated_at / inserted_at), com paginação. Na primeira vez em cada
+ *   computador, baixa o histórico inteiro.
+ * - Produtos, clientes e dívidas: lista completa paginada (a cada 5 min para
+ *   produtos e clientes, a cada ciclo para dívidas). O valor mostrado é a foto
+ *   do servidor mais as operações que a foto ainda não inclui, para o estoque
+ *   e a dívida não "voltarem" enquanto a fila não foi enviada.
+ * - Registros que existem só neste computador (versões antigas que falharam
+ *   ao enviar) são listados para o usuário decidir; nada é apagado sozinho.
  */
 
-import { getCurrentUserId, isSupabaseEnabled } from './client'
+import { getCurrentUserId, isServerUnreachable, isSupabaseEnabled } from './client'
 import { getStorageOwner, setStorageOwner, storage } from '../persist'
 import {
-  getProductsFromSupabase,
-  saveProductToSupabase,
-  updateProductInSupabase,
-  deleteProductFromSupabase,
-} from './services/products'
+  applyStockOverlay,
+  collectOverlayEntries,
+  configureOutbox,
+  describeError,
+  flushOutbox,
+  getDoneEntries,
+  getPendingEntries,
+  pruneDoneEntries,
+  withOutboxPaused,
+  type OutboxEntry,
+} from '../outbox'
 import {
-  getCustomersFromSupabase,
-  saveCustomerToSupabase,
-  updateCustomerInSupabase,
-  deleteCustomerFromSupabase,
-} from './services/customers'
+  executeOutboxOp,
+  fetchAdjustmentsInsertedSince,
+  fetchAllAdjustmentIds,
+  fetchAllCustomers,
+  fetchAllDebtPaymentIds,
+  fetchAllProducts,
+  fetchAllSaleIds,
+  fetchCustomerDebts,
+  fetchDebtPaymentsChangedSince,
+  fetchSalesChangedSince,
+} from './services/remote-ops'
 import {
-  getSalesFromSupabase,
-  saveSaleToSupabase,
-  getSalesByDateRangeFromSupabase,
   deleteSaleFromSupabase,
   backfillSaleItemsToSupabase,
   getSaleItemsBySaleIdsFromSupabase,
 } from './services/sales'
 import { getLatestAdjustmentItemsBySaleIdsFromSupabase } from './services/sale-adjustments'
-import type { Sale } from '@/types/pdv'
+import { getCashRegistersFromSupabase } from './services/cash-register'
+import { getStockEntriesFromSupabase } from './services/stock'
+import type { Customer, DebtPayment, Product, Sale, SaleAdjustment } from '@/types/pdv'
 import {
-  getCashRegistersFromSupabase,
-  getOpenCashRegisterFromSupabase,
-  openCashRegisterInSupabase,
-  closeCashRegisterInSupabase,
-} from './services/cash-register'
-import {
-  getDebtPaymentsFromSupabase,
-  saveDebtPaymentToSupabase,
-  getDebtPaymentsForCustomerFromSupabase,
-} from './services/debt-payments'
-import {
-  getStockEntriesFromSupabase,
-  saveStockEntryToSupabase,
-  recordStockMovementInSupabase,
-} from './services/stock'
-import {
-  getSaleAdjustmentsFromSupabase,
-  getAdjustmentsForSaleFromSupabase,
-  saveSaleAdjustmentToSupabase,
-} from './services/sale-adjustments'
+  EMPTY_LOCAL_ONLY,
+  getDebtSnapshot,
+  getSyncState,
+  setDebtSnapshot,
+  updateSyncState,
+  type LocalOnlyRecords,
+} from '../sync-state'
+
+/** Usuário confirmado pelo servidor; sem conexão, lança erro de rede (a fila espera). */
+async function getOutboxUserId(): Promise<string | null> {
+  const userId = await getCurrentUserId()
+  if (!userId && isServerUnreachable()) throw new TypeError('Failed to fetch')
+  return userId
+}
+
+configureOutbox({ execute: executeOutboxOp, getUserId: getOutboxUserId })
 
 // Flag para controlar sincronização
 let isSyncing = false
@@ -67,11 +82,27 @@ let syncInitialized = false
 let syncIntervalId: ReturnType<typeof setInterval> | null = null
 let onlineHandlerRegistered = false
 let slowSyncCycle = 0
+/** Ids vistos na última lista completa do servidor (para achar registros só locais). */
+let lastRemoteProductIds: Set<string> | null = null
+let lastRemoteCustomerIds: Set<string> | null = null
+
 const SYNC_INTERVAL = 30000 // 30 segundos
 const SLOW_SYNC_EVERY = 10  // dados estáticos a cada 10 ciclos (5 minutos)
 const DATA_UPDATED_EVENT = 'pdv:data-updated'
+const SYNC_ACTIVITY_EVENT = 'pdv:sync-activity'
 const CASH_REOPEN_GRACE_MS = 30000
 const PENDING_SALE_DELETIONS_KEY = 'pdv_sales_pending_deletions'
+
+export function isSyncRunning() {
+  return isSyncing
+}
+
+function emitActivity() {
+  if (typeof window === 'undefined') return
+  window.dispatchEvent(new CustomEvent(SYNC_ACTIVITY_EVENT, {
+    detail: { syncing: isSyncing, unreachable: isServerUnreachable() },
+  }))
+}
 
 function getPendingSaleDeletionIds(): string[] {
   try {
@@ -87,13 +118,7 @@ function setPendingSaleDeletionIds(ids: string[]) {
   storage.setItem(PENDING_SALE_DELETIONS_KEY, JSON.stringify(Array.from(new Set(ids))))
 }
 
-export function markSalePendingDeletion(saleId: string) {
-  if (!saleId) return
-  const ids = getPendingSaleDeletionIds()
-  if (ids.includes(saleId)) return
-  setPendingSaleDeletionIds([...ids, saleId])
-}
-
+/** Exclusões feitas pela versão antiga do app que ainda não chegaram ao servidor. */
 export function clearPendingSaleDeletion(saleId: string) {
   if (!saleId) return
   const ids = getPendingSaleDeletionIds()
@@ -117,27 +142,25 @@ function notifyDataUpdated(key: string) {
   window.dispatchEvent(new CustomEvent(DATA_UPDATED_EVENT, { detail: { key } }))
 }
 
-function syncLocalSnapshot(key: string, data: unknown, options?: { preventShrink?: boolean }) {
-  // A conta mudou durante o sync: estes dados são da conta anterior.
-  if (syncOwner && getStorageOwner() !== syncOwner) return
+/** A conta mudou durante o sync: os dados baixados são da conta anterior. */
+function ownerChanged() {
+  return !!syncOwner && getStorageOwner() !== syncOwner
+}
 
-  const next = JSON.stringify(data)
-  const current = storage.getItem(key)
-
-  if (options?.preventShrink) {
-    try {
-      const currentParsed = current ? JSON.parse(current) : []
-      const nextParsed = Array.isArray(data) ? data : []
-      if (Array.isArray(currentParsed) && currentParsed.length > nextParsed.length) {
-        // Evita regressão visual quando a escrita local ainda não foi refletida no Supabase.
-        return
-      }
-    } catch {
-      // Se falhar parse, segue fluxo padrão de atualização.
-    }
+function readList<T>(key: string): T[] {
+  try {
+    const raw = storage.getItem(key)
+    const parsed = raw ? JSON.parse(raw) : []
+    return Array.isArray(parsed) ? parsed : []
+  } catch {
+    return []
   }
+}
 
-  if (current !== next) {
+function writeListIfChanged(key: string, data: unknown[]) {
+  if (ownerChanged()) return
+  const next = JSON.stringify(data)
+  if (storage.getItem(key) !== next) {
     storage.setItem(key, next)
     notifyDataUpdated(key)
   }
@@ -147,11 +170,7 @@ function syncCashRegistersSnapshot(supabaseRegisters: unknown) {
   const nextRegisters = Array.isArray(supabaseRegisters)
     ? supabaseRegisters.filter(isSyncCashRegister)
     : []
-  const currentRaw = storage.getItem('pdv_cash_registers')
-  const currentRegisters: unknown = currentRaw ? JSON.parse(currentRaw) : []
-  const localList = Array.isArray(currentRegisters)
-    ? currentRegisters.filter(isSyncCashRegister)
-    : []
+  const localList = readList<unknown>('pdv_cash_registers').filter(isSyncCashRegister)
 
   const hasLocalOpen = localList.some((r) => r.status === 'open')
   const hasSupabaseOpen = nextRegisters.some((r) => r.status === 'open')
@@ -163,16 +182,10 @@ function syncCashRegistersSnapshot(supabaseRegisters: unknown) {
   // Evita "caixa aberto" falso logo após fechamento local.
   if (!hasLocalOpen && hasSupabaseOpen && inCloseGraceWindow) return
 
-  const supabaseById = new Map(
-    nextRegisters
-      .map((r) => [r.id, r] as const)
-  )
-
+  const supabaseById = new Map(nextRegisters.map((r) => [r.id, r] as const))
   const mergedById = new Map<string, SyncCashRegister>()
 
   for (const localRegister of localList) {
-    if (!localRegister?.id) continue
-
     const remoteRegister = supabaseById.get(localRegister.id)
     if (!remoteRegister) {
       // Mantém registros locais ainda não refletidos no Supabase.
@@ -200,7 +213,6 @@ function syncCashRegistersSnapshot(supabaseRegisters: unknown) {
   }
 
   for (const remoteRegister of nextRegisters) {
-    if (!remoteRegister?.id) continue
     if (!mergedById.has(remoteRegister.id)) {
       mergedById.set(remoteRegister.id, remoteRegister)
     }
@@ -210,7 +222,7 @@ function syncCashRegistersSnapshot(supabaseRegisters: unknown) {
     (a, b) => new Date(b.openedAt || 0).getTime() - new Date(a.openedAt || 0).getTime()
   )
 
-  syncLocalSnapshot('pdv_cash_registers', mergedRegisters)
+  writeListIfChanged('pdv_cash_registers', mergedRegisters)
 }
 
 /**
@@ -227,11 +239,13 @@ export async function syncWithSupabase(options?: { force?: boolean }) {
 
   // Evita sobrescrever cache local com listas vazias antes do login.
   const userId = await getCurrentUserId()
+  emitActivity()
   if (!userId) return
 
   // Garante que os dados locais em uso são desta conta antes de gravar qualquer coisa.
   await setStorageOwner(userId)
-  const fullSync = !!options?.force || lastFullSyncOwner !== userId
+  const sessionStart = lastFullSyncOwner !== userId
+  const fullSync = !!options?.force || sessionStart
 
   const now = Date.now()
   if (!fullSync && now - lastSyncTime < SYNC_INTERVAL) return
@@ -239,6 +253,7 @@ export async function syncWithSupabase(options?: { force?: boolean }) {
   isSyncing = true
   syncOwner = userId
   lastSyncTime = now
+  emitActivity()
 
   try {
     slowSyncCycle = (slowSyncCycle + 1) % SLOW_SYNC_EVERY
@@ -249,27 +264,50 @@ export async function syncWithSupabase(options?: { force?: boolean }) {
       slowSyncCycle = 0
     }
 
-    // Dados dinâmicos: sincronizados em todo ciclo (30s)
-    const fastSyncs = [
-      syncSalesInBackground(),
-      syncCashRegistersInBackground(),
-    ]
+    // 1. Envia o que está na fila antes de baixar.
+    await flushOutbox()
 
-    // Dados estáticos: sincronizados a cada 10 ciclos (5 min) para reduzir carga no Supabase
-    const slowSyncs = isSlowCycle ? [
-      syncProductsInBackground(),
-      syncCustomersInBackground(),
-      syncDebtPaymentsInBackground(),
-      syncStockEntriesInBackground(),
-      syncSaleAdjustmentsInBackground(),
-    ] : []
+    // 2. Registros que se juntam pelo id.
+    const results = await Promise.allSettled([
+      syncLegacyPendingDeletions(),
+      syncSales(userId),
+      syncCashRegisters(),
+      ...(isSlowCycle ? [
+        syncDebtPayments(userId),
+        syncAdjustments(userId),
+        syncStockEntries(),
+      ] : []),
+    ])
 
-    await Promise.allSettled([...fastSyncs, ...slowSyncs])
+    // 3. Fotos completas. O envio fica pausado para nenhuma operação ser
+    //    confirmada no meio da busca e acabar contada duas vezes.
+    await withOutboxPaused(async () => {
+      results.push(...await Promise.allSettled([
+        syncCustomerDebts(),
+        ...(isSlowCycle ? [syncProducts(userId), syncCustomers(userId)] : []),
+      ]))
+      // 4. Uma vez por sessão: registros antigos que só existem neste computador.
+      if (sessionStart && isSlowCycle) {
+        results.push(...await Promise.allSettled([detectLocalOnlyRecords(userId)]))
+      }
+    })
+
+    pruneDoneEntries(oldestSnapshotInUse())
+
+    const failure = results.find((r): r is PromiseRejectedResult => r.status === 'rejected')
+    if (!ownerChanged()) {
+      updateSyncState({
+        lastDownloadAt: Date.now(),
+        lastDownloadError: failure ? describeError(failure.reason) : null,
+      })
+    }
+    if (failure) console.error('[Sync] Falha ao baixar dados:', failure.reason)
   } catch (error) {
     console.error('Erro na sincronização com Supabase:', error)
   } finally {
     isSyncing = false
     syncOwner = null
+    emitActivity()
     if (rerunRequested) {
       rerunRequested = false
       void syncWithSupabase({ force: true })
@@ -277,55 +315,21 @@ export async function syncWithSupabase(options?: { force?: boolean }) {
   }
 }
 
-// ============================================================================
-// BACKGROUND SYNCS (não bloqueia o frontend)
-// ============================================================================
-
-async function syncProductsInBackground() {
-  try {
-    const supabaseProducts = await getProductsFromSupabase()
-    const localProductsRaw = storage.getItem('pdv_products')
-    const localProducts = localProductsRaw ? JSON.parse(localProductsRaw) : []
-    const localActiveById = new Map(
-      (Array.isArray(localProducts) ? localProducts : []).map((p: any) => [p?.id, p?.isActive])
-    )
-
-    // OPTIMIZATION: Preserve local active states and merge with Supabase data
-    const mergedProducts = supabaseProducts.map((p: any) => {
-      if (typeof p.isActive !== 'boolean') {
-        const localIsActive = localActiveById.get(p.id)
-        if (typeof localIsActive === 'boolean') {
-          return { ...p, isActive: localIsActive, status: localIsActive ? 'active' : 'inactive' }
-        }
-      }
-      return p
-    })
-
-    syncLocalSnapshot('pdv_products', mergedProducts, { preventShrink: true })
-    console.debug(`[Sync] ${mergedProducts.length} produtos sincronizados`)
-  } catch (error) {
-    console.error('[Sync] Erro ao sincronizar produtos:', error)
-  }
+/** Foto mais antiga ainda usada para calcular saldos (os concluídos depois dela não podem sumir). */
+function oldestSnapshotInUse(): number | null {
+  const state = getSyncState()
+  const times = [state.productsSnapshotFrom, getDebtSnapshot()?.fetchedFrom].filter(
+    (t): t is number => typeof t === 'number',
+  )
+  return times.length ? Math.min(...times) : null
 }
 
-async function syncCustomersInBackground() {
-  try {
-    const supabaseCustomers = await getCustomersFromSupabase()
-    syncLocalSnapshot('pdv_customers', supabaseCustomers, { preventShrink: true })
-    console.debug(`[Sync] ${supabaseCustomers.length} clientes sincronizados`)
-  } catch (error) {
-    console.error('[Sync] Erro ao sincronizar clientes:', error)
-  }
-}
+// ============================================================================
+// VENDAS, RECEBIMENTOS E EDIÇÕES (incremental)
+// ============================================================================
 
 function readLocalSales(): Sale[] {
-  try {
-    const raw = storage.getItem('pdv_sales')
-    const parsed = raw ? JSON.parse(raw) : []
-    return Array.isArray(parsed) ? parsed : []
-  } catch {
-    return []
-  }
+  return readList<Sale>('pdv_sales')
 }
 
 function isSaleMissingItems(sale: Sale): boolean {
@@ -373,7 +377,7 @@ export async function repairLocalSalesMissingItems(options?: {
   }
 
   let repaired = 0
-  const updatedSales = localSales.map((sale) => {
+  const updatedSales = readLocalSales().map((sale) => {
     const recoveredItems = itemsBySaleId[sale.id]
     if (!recoveredItems?.length || !isSaleMissingItems(sale)) return sale
     repaired += 1
@@ -381,7 +385,7 @@ export async function repairLocalSalesMissingItems(options?: {
   })
 
   if (repaired > 0) {
-    syncLocalSnapshot('pdv_sales', updatedSales, { preventShrink: true })
+    writeListIfChanged('pdv_sales', updatedSales)
     console.debug(`[Sync] ${repaired} venda(s) recuperada(s) com itens do Supabase`)
   }
 
@@ -407,139 +411,273 @@ function mergeSaleItems(localItems: Sale['items'], remoteItems: Sale['items']): 
   })
 }
 
-function mergeSaleRecord(local: Sale, remote: Sale): Sale {
-  const mergedItems = mergeSaleItems(local.items, remote.items)
-
+export function mergeSaleRecord(local: Sale, remote: Sale): Sale {
+  // Cancelamento não se desfaz: vale o lado que já cancelou.
+  const cancelled = local.status === 'cancelled' || remote.status === 'cancelled'
+  const cancelSource = remote.status === 'cancelled' ? remote : local
   return {
     ...remote,
-    items: mergedItems,
+    items: mergeSaleItems(local.items, remote.items),
     payments: remote.payments?.length ? remote.payments : (local.payments ?? []),
     customerId: remote.customerId ?? local.customerId,
     customerName: remote.customerName ?? local.customerName,
     fiadoAmount: remote.fiadoAmount ?? local.fiadoAmount,
-    isDebtPayment: remote.isDebtPayment ?? local.isDebtPayment,
+    isDebtPayment: local.isDebtPayment || remote.isDebtPayment,
+    status: cancelled ? 'cancelled' : 'completed',
+    cancelledAt: cancelled ? cancelSource.cancelledAt : undefined,
+    cancelReason: cancelled ? cancelSource.cancelReason : undefined,
   }
 }
 
-function mergeSalesWithLocal(localSales: Sale[], remoteSales: Sale[]): Sale[] {
-  const localById = new Map(localSales.map((sale) => [sale.id, sale]))
-  const mergedById = new Map<string, Sale>()
-
-  for (const remoteSale of remoteSales) {
-    const localSale = localById.get(remoteSale.id)
-    mergedById.set(remoteSale.id, localSale ? mergeSaleRecord(localSale, remoteSale) : remoteSale)
-  }
-
-  for (const localSale of localSales) {
-    if (!mergedById.has(localSale.id)) {
-      mergedById.set(localSale.id, localSale)
+/** Junta registros pelo id. Devolve a lista nova e se algo mudou. */
+function mergeById<T extends { id: string }>(
+  local: T[],
+  remote: T[],
+  merge: (local: T, remote: T) => T,
+): { list: T[]; changed: boolean } {
+  const indexById = new Map(local.map((item, index) => [item.id, index]))
+  const list = local.slice()
+  let changed = false
+  for (const remoteItem of remote) {
+    const index = indexById.get(remoteItem.id)
+    if (index === undefined) {
+      indexById.set(remoteItem.id, list.length)
+      list.push(remoteItem)
+      changed = true
+      continue
+    }
+    const merged = merge(list[index], remoteItem)
+    if (JSON.stringify(merged) !== JSON.stringify(list[index])) {
+      list[index] = merged
+      changed = true
     }
   }
-
-  return Array.from(mergedById.values())
+  return { list, changed }
 }
 
-async function syncSalesInBackground() {
-  try {
-    const pendingDeletionIds = getPendingSaleDeletionIds()
-    if (pendingDeletionIds.length > 0) {
-      const deletionResults = await Promise.allSettled(
-        pendingDeletionIds.map(async (saleId) => ({ saleId, deleted: await deleteSaleFromSupabase(saleId) }))
-      )
+async function syncLegacyPendingDeletions() {
+  const pendingDeletionIds = getPendingSaleDeletionIds()
+  if (pendingDeletionIds.length === 0) return
+  const results = await Promise.allSettled(
+    pendingDeletionIds.map(async (saleId) => ({ saleId, deleted: await deleteSaleFromSupabase(saleId) }))
+  )
+  results.forEach((result) => {
+    if (result.status === 'fulfilled' && result.value.deleted) {
+      clearPendingSaleDeletion(result.value.saleId)
+    }
+  })
+}
 
-      deletionResults.forEach((result) => {
-        if (result.status === 'fulfilled' && result.value.deleted) {
-          clearPendingSaleDeletion(result.value.saleId)
+async function syncSales(userId: string) {
+  const { sales: remoteSales, cursor } = await fetchSalesChangedSince(userId, getSyncState().salesCursor)
+  if (ownerChanged()) return
+
+  const pendingDeletion = new Set(getPendingSaleDeletionIds())
+  const visibleRemote = remoteSales.filter((sale) => !pendingDeletion.has(sale.id))
+  const local = readLocalSales()
+  const localById = new Map(local.map((sale) => [sale.id, sale]))
+  const { list, changed } = mergeById(local, visibleRemote, mergeSaleRecord)
+  if (changed) writeListIfChanged('pdv_sales', list)
+  updateSyncState({ salesCursor: cursor })
+
+  // Repõe itens no Supabase quando a venda existe lá sem itens mas o local ainda tem.
+  await Promise.allSettled(
+    visibleRemote
+      .filter((remote) => !remote.isDebtPayment && (remote.items?.length ?? 0) === 0)
+      .map(async (remote) => {
+        const localSale = localById.get(remote.id)
+        if (localSale && (localSale.items?.length ?? 0) > 0) {
+          await backfillSaleItemsToSupabase(remote.id, localSale.items)
         }
       })
+  )
+
+  if (remoteSales.length > 0) console.debug(`[Sync] ${remoteSales.length} venda(s) baixada(s)`)
+  await repairLocalSalesMissingItems()
+}
+
+async function syncDebtPayments(userId: string) {
+  const { payments, cursor } = await fetchDebtPaymentsChangedSince(userId, getSyncState().debtPaymentsCursor)
+  if (ownerChanged()) return
+  const { list, changed } = mergeById(readList<DebtPayment>('pdv_debt_payments'), payments, (local, remote) => ({
+    ...remote,
+    saleId: remote.saleId ?? local.saleId,
+    cancelledAt: remote.cancelledAt ?? local.cancelledAt,
+  }))
+  if (changed) writeListIfChanged('pdv_debt_payments', list)
+  updateSyncState({ debtPaymentsCursor: cursor })
+}
+
+async function syncAdjustments(userId: string) {
+  const { adjustments, cursor } = await fetchAdjustmentsInsertedSince(userId, getSyncState().adjustmentsCursor)
+  if (ownerChanged()) return
+  const { list, changed } = mergeById(readList<SaleAdjustment>('pdv_sale_adjustments'), adjustments, (local, remote) => ({
+    ...remote,
+    items: remote.items.length ? remote.items : local.items,
+  }))
+  if (changed) writeListIfChanged('pdv_sale_adjustments', list)
+  updateSyncState({ adjustmentsCursor: cursor })
+}
+
+async function syncCashRegisters() {
+  const supabaseRegisters = await getCashRegistersFromSupabase()
+  syncCashRegistersSnapshot(supabaseRegisters)
+}
+
+async function syncStockEntries() {
+  const supabaseEntries = await getStockEntriesFromSupabase()
+  if (supabaseEntries.length === 0) return
+  const { list, changed } = mergeById(readList<{ id: string }>('pdv_stock_entries'), supabaseEntries, (_local, remote) => remote)
+  if (changed) writeListIfChanged('pdv_stock_entries', list)
+}
+
+// ============================================================================
+// FOTOS COMPLETAS: PRODUTOS, CLIENTES E DÍVIDAS
+// ============================================================================
+
+/**
+ * Produtos do servidor + o que a foto ainda não inclui (cadastros, edições,
+ * exclusões e movimentações de estoque na fila) + produtos que só existem
+ * neste computador.
+ */
+export function buildProductsView(
+  remote: Product[],
+  local: Product[],
+  entries: OutboxEntry[],
+): Product[] {
+  const byId = new Map(remote.map((p) => [p.id, p]))
+  const deleted = new Set<string>()
+
+  for (const entry of entries) {
+    const op = entry.op
+    if (op.type === 'product.create' && !byId.has(op.product.id)) {
+      byId.set(op.product.id, { ...op.product, stock: op.initialStock })
+      deleted.delete(op.product.id)
+    } else if (op.type === 'product.update') {
+      const current = byId.get(op.productId)
+      if (current) {
+        const merged = { ...current, ...op.updates }
+        if (op.updates.isActive !== undefined) merged.status = op.updates.isActive ? 'active' : 'inactive'
+        else if (op.updates.status !== undefined) merged.isActive = op.updates.status !== 'inactive'
+        byId.set(op.productId, merged)
+      }
+    } else if (op.type === 'product.delete') {
+      byId.delete(op.productId)
+      deleted.add(op.productId)
     }
-
-    // OPTIMIZATION: Only sync recent sales (last 30 days) to reduce payload
-    // Local storage already has older sales
-    const thirtyDaysAgo = new Date()
-    thirtyDaysAgo.setDate(thirtyDaysAgo.getDate() - 30)
-    const supabaseSales = await getSalesByDateRangeFromSupabase(thirtyDaysAgo, new Date())
-    const activePendingDeletionIds = new Set(getPendingSaleDeletionIds())
-    const visibleSupabaseSales = supabaseSales.filter((sale) => !activePendingDeletionIds.has(sale.id))
-    
-    const localSalesRaw = storage.getItem('pdv_sales')
-    const localSales: Sale[] = Array.isArray(localSalesRaw ? JSON.parse(localSalesRaw) : [])
-      ? (localSalesRaw ? JSON.parse(localSalesRaw) : [])
-      : []
-    const visibleLocalSales = localSales.filter((sale) => !activePendingDeletionIds.has(sale.id))
-
-    const recentLocalSales = visibleLocalSales.filter((sale) => {
-      const createdAt = new Date(sale.createdAt)
-      return Number.isFinite(createdAt.getTime()) && createdAt >= thirtyDaysAgo
-    })
-
-    const mergedRecentSales = mergeSalesWithLocal(recentLocalSales, visibleSupabaseSales)
-    const mergedRecentIds = new Set(mergedRecentSales.map((sale) => sale.id))
-    const olderLocalSales = visibleLocalSales.filter((sale) => !mergedRecentIds.has(sale.id))
-    const mergedSales = [...olderLocalSales, ...mergedRecentSales]
-
-    // Repõe itens no Supabase quando a venda existe lá sem itens mas o local ainda tem.
-    // Vendas que não existem no Supabase ficam de fora: inserir itens nelas é
-    // barrado pelo RLS (403) e repetia a cada sync.
-    const remoteSalesById = new Map(visibleSupabaseSales.map((remote) => [remote.id, remote]))
-    await Promise.allSettled(
-      mergedRecentSales
-        .filter((sale) => (sale.items?.length ?? 0) > 0)
-        .map(async (sale) => {
-          const remoteSale = remoteSalesById.get(sale.id)
-          if (remoteSale && (remoteSale.items?.length ?? 0) === 0) {
-            await backfillSaleItemsToSupabase(sale.id, sale.items)
-          }
-        })
-    )
-
-    syncLocalSnapshot('pdv_sales', mergedSales, { preventShrink: true })
-    console.debug(`[Sync] ${visibleSupabaseSales.length} vendas sincronizadas (últimos 30 dias)`)
-
-    await repairLocalSalesMissingItems()
-  } catch (error) {
-    console.error('[Sync] Erro ao sincronizar vendas:', error)
   }
+
+  const stock = applyStockOverlay(new Map([...byId].map(([id, p]) => [id, p.stock])), entries)
+  const result = [...byId.values()].map((p) => ({ ...p, stock: stock.get(p.id) ?? p.stock }))
+
+  for (const p of local) {
+    if (!byId.has(p.id) && !deleted.has(p.id)) result.push(p)
+  }
+
+  return result.sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''))
 }
 
-async function syncCashRegistersInBackground() {
-  try {
-    const supabaseRegisters = await getCashRegistersFromSupabase()
-    syncCashRegistersSnapshot(supabaseRegisters)
-    console.debug(`[Sync] ${supabaseRegisters.length} caixas sincronizadas`)
-  } catch (error) {
-    console.error('[Sync] Erro ao sincronizar caixas:', error)
+export function buildCustomersView(remote: Customer[], local: Customer[], entries: OutboxEntry[]): Customer[] {
+  const byId = new Map(remote.map((c) => [c.id, c]))
+  for (const entry of entries) {
+    const op = entry.op
+    if (op.type === 'customer.create' && !byId.has(op.customer.id)) {
+      byId.set(op.customer.id, op.customer)
+    } else if (op.type === 'customer.update') {
+      const current = byId.get(op.customerId)
+      if (current) byId.set(op.customerId, { ...current, ...op.updates })
+    }
   }
+  const result = [...byId.values()]
+  for (const c of local) {
+    if (!byId.has(c.id)) result.push(c)
+  }
+  return result
 }
 
-async function syncDebtPaymentsInBackground() {
-  try {
-    const supabasePayments = await getDebtPaymentsFromSupabase()
-    syncLocalSnapshot('pdv_debt_payments', supabasePayments, { preventShrink: true })
-    console.debug(`[Sync] ${supabasePayments.length} pagamentos de dívida sincronizados`)
-  } catch (error) {
-    console.error('[Sync] Erro ao sincronizar pagamentos de dívida:', error)
-  }
+async function syncProducts(userId: string) {
+  const startedAt = Date.now()
+  const remote = await fetchAllProducts(userId)
+  if (ownerChanged()) return
+  lastRemoteProductIds = new Set(remote.map((p) => p.id))
+
+  const view = buildProductsView(remote, readList<Product>('pdv_products'), collectOverlayEntries(startedAt))
+  writeListIfChanged('pdv_products', view)
+  // O estado ativo/inativo passa a seguir a lista sincronizada.
+  storage.setItem('pdv_product_active_map', JSON.stringify(
+    Object.fromEntries(view.map((p) => [p.id, p.isActive !== false]))
+  ))
+  updateSyncState({ productsSnapshotFrom: startedAt })
 }
 
-async function syncStockEntriesInBackground() {
-  try {
-    const supabaseEntries = await getStockEntriesFromSupabase()
-    syncLocalSnapshot('pdv_stock_entries', supabaseEntries)
-    console.debug(`[Sync] ${supabaseEntries.length} entradas de estoque sincronizadas`)
-  } catch (error) {
-    console.error('[Sync] Erro ao sincronizar estoque:', error)
-  }
+async function syncCustomers(userId: string) {
+  const startedAt = Date.now()
+  const remote = await fetchAllCustomers(userId)
+  if (ownerChanged()) return
+  lastRemoteCustomerIds = new Set(remote.map((c) => c.id))
+
+  const view = buildCustomersView(remote, readList<Customer>('pdv_customers'), collectOverlayEntries(startedAt))
+  writeListIfChanged('pdv_customers', view)
+  updateSyncState({ customersSnapshotFrom: startedAt })
 }
 
-async function syncSaleAdjustmentsInBackground() {
-  try {
-    const supabaseAdjustments = await getSaleAdjustmentsFromSupabase()
-    syncLocalSnapshot('pdv_sale_adjustments', supabaseAdjustments)
-    console.debug(`[Sync] ${supabaseAdjustments.length} ajustes de venda sincronizados`)
-  } catch (error) {
-    console.error('[Sync] Erro ao sincronizar ajustes:', error)
+async function syncCustomerDebts() {
+  const startedAt = Date.now()
+  const debts = await fetchCustomerDebts()
+  if (ownerChanged()) return
+  setDebtSnapshot({ fetchedFrom: startedAt, debts })
+}
+
+// ============================================================================
+// REGISTROS QUE SÓ EXISTEM NESTE COMPUTADOR
+// ============================================================================
+
+function queuedIds(entries: OutboxEntry[]) {
+  const ids = { products: new Set<string>(), customers: new Set<string>(), sales: new Set<string>(), debtPayments: new Set<string>(), adjustments: new Set<string>() }
+  for (const { op } of entries) {
+    if (op.type === 'product.create') ids.products.add(op.product.id)
+    else if (op.type === 'customer.create') ids.customers.add(op.customer.id)
+    else if (op.type === 'sale.finalize') ids.sales.add(op.sale.id)
+    else if (op.type === 'debt_payment.create') ids.debtPayments.add(op.payment.id)
+    else if (op.type === 'sale.adjust') ids.adjustments.add(op.adjustment.id)
   }
+  return ids
+}
+
+async function detectLocalOnlyRecords(userId: string) {
+  if (!lastRemoteProductIds || !lastRemoteCustomerIds) return
+  const [saleIds, paymentIds, adjustmentIds] = await Promise.all([
+    fetchAllSaleIds(userId),
+    fetchAllDebtPaymentIds(userId),
+    fetchAllAdjustmentIds(userId),
+  ])
+  if (ownerChanged()) return
+
+  const queued = queuedIds([...getPendingEntries(), ...getDoneEntries()])
+  const pendingDeletion = new Set(getPendingSaleDeletionIds())
+  const remoteProducts = lastRemoteProductIds
+  const remoteCustomers = lastRemoteCustomerIds
+
+  const localOnly: LocalOnlyRecords = {
+    ...EMPTY_LOCAL_ONLY,
+    products: readList<Product>('pdv_products')
+      .filter((p) => !remoteProducts.has(p.id) && !queued.products.has(p.id))
+      .map((p) => p.id),
+    customers: readList<Customer>('pdv_customers')
+      .filter((c) => !remoteCustomers.has(c.id) && !queued.customers.has(c.id))
+      .map((c) => c.id),
+    sales: readLocalSales()
+      .filter((s) => !saleIds.has(s.id) && !queued.sales.has(s.id) && !pendingDeletion.has(s.id))
+      .map((s) => s.id),
+    debtPayments: readList<DebtPayment>('pdv_debt_payments')
+      .filter((p) => !paymentIds.has(p.id) && !queued.debtPayments.has(p.id))
+      .map((p) => p.id),
+    adjustments: readList<SaleAdjustment>('pdv_sale_adjustments')
+      .filter((a) => !adjustmentIds.has(a.id) && !queued.adjustments.has(a.id))
+      .map((a) => a.id),
+  }
+
+  updateSyncState({ localOnly, localOnlyCheckedAt: Date.now() })
 }
 
 // ============================================================================
@@ -588,5 +726,6 @@ export function initializeSync() {
 
 function handleOnline() {
   console.log('Online - sincronizando com Supabase...')
+  void flushOutbox({ force: true })
   syncWithSupabase()
 }

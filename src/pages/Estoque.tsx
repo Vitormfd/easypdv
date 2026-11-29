@@ -1,8 +1,10 @@
 import { useState, useEffect, useMemo } from 'react';
-import { Plus, Search, AlertTriangle, Edit2, Trash2, PackagePlus, X, Upload, Download, ToggleLeft, ToggleRight } from 'lucide-react';
+import { Plus, Search, AlertTriangle, Edit2, Trash2, PackagePlus, X, Upload, Download, ToggleLeft, ToggleRight, History } from 'lucide-react';
 import type { Product, ProductUnit } from '@/types/pdv';
 import ImportProducts from '@/components/ImportProducts';
-import { getProducts, saveProduct, updateProduct, deleteProduct, saveStockEntry, findProductConflict } from '@/lib/store';
+import { getProducts, saveProduct, updateProduct, deleteProduct, findProductConflict } from '@/lib/store';
+import StockMovementDialog from '@/components/StockMovementDialog';
+import StockHistoryDialog from '@/components/StockHistoryDialog';
 import { formatCurrency, unitLabels } from '@/lib/format';
 import { exportProductsToExcel } from '@/lib/exportExcel';
 import { toast } from 'sonner';
@@ -17,8 +19,8 @@ export default function EstoquePage() {
   const [showForm, setShowForm] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [form, setForm] = useState(emptyForm);
-  const [stockEntryProduct, setStockEntryProduct] = useState<Product | null>(null);
-  const [stockEntryQty, setStockEntryQty] = useState(0);
+  const [movementProduct, setMovementProduct] = useState<Product | null>(null);
+  const [historyProduct, setHistoryProduct] = useState<Product | null>(null);
   const [showImport, setShowImport] = useState(false);
 
   const reload = () => setProducts(getProducts());
@@ -57,6 +59,8 @@ export default function EstoquePage() {
     if (!data.barcode) delete data.barcode;
     if (!data.expiryDate) delete data.expiryDate;
     if (editingId) {
+      // O estoque só muda por movimentação (entrada, saída ou inventário).
+      delete data.stock;
       updateProduct(editingId, data);
       toast.success('Produto atualizado');
     } else {
@@ -93,16 +97,8 @@ export default function EstoquePage() {
     reload();
   };
 
-  const handleStockEntry = () => {
-    if (!stockEntryProduct || stockEntryQty <= 0) return;
-    saveStockEntry({ productId: stockEntryProduct.id, quantity: stockEntryQty });
-    toast.success(`${stockEntryQty} ${unitLabels[stockEntryProduct.unit]} adicionado(s)`);
-    setStockEntryProduct(null);
-    setStockEntryQty(0);
-    reload();
-  };
-
   const lowStockCount = products.filter(p => p.isActive !== false && p.stock <= p.minStock).length;
+  const negativeStockCount = products.filter(p => p.isActive !== false && p.stock < 0).length;
 
   return (
     <div className="space-y-4 animate-fade-in">
@@ -123,6 +119,15 @@ export default function EstoquePage() {
           </button>
         </div>
       </div>
+
+      {negativeStockCount > 0 && (
+        <div className="flex items-center gap-3 bg-destructive/10 text-destructive rounded-xl px-4 py-3 border border-destructive/20">
+          <AlertTriangle className="w-5 h-5 flex-shrink-0" />
+          <span className="text-sm font-medium">
+            {negativeStockCount} produto(s) com estoque negativo: foi vendido mais do que o registrado. Confira com uma entrada ou inventário.
+          </span>
+        </div>
+      )}
 
       {lowStockCount > 0 && (
         <div className="flex items-center gap-3 bg-warning/10 text-warning rounded-xl px-4 py-3 border border-warning/20">
@@ -191,8 +196,11 @@ export default function EstoquePage() {
                   </td>
                   <td className="px-4 py-3 text-right">
                     <div className="flex items-center justify-end gap-1">
-                      <button onClick={() => setStockEntryProduct(p)} className="w-8 h-8 rounded-lg flex items-center justify-center text-accent hover:bg-accent/10 transition-all" title="Entrada de estoque">
+                      <button onClick={() => setMovementProduct(p)} className="w-8 h-8 rounded-lg flex items-center justify-center text-accent hover:bg-accent/10 transition-all" title="Movimentar estoque">
                         <PackagePlus className="w-4 h-4" />
+                      </button>
+                      <button onClick={() => setHistoryProduct(p)} className="w-8 h-8 rounded-lg flex items-center justify-center text-muted-foreground hover:bg-muted transition-all" title="Histórico do estoque">
+                        <History className="w-4 h-4" />
                       </button>
                       <button onClick={() => handleEdit(p)} className="w-8 h-8 rounded-lg flex items-center justify-center text-muted-foreground hover:bg-muted transition-all" title="Editar">
                         <Edit2 className="w-4 h-4" />
@@ -274,10 +282,18 @@ export default function EstoquePage() {
                 </div>
               </div>
               <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="text-sm font-medium mb-1 block">Qtd. Inicial</label>
-                  <input className="input-pdv" type="number" step={form.unit === 'un' ? 1 : 0.1} min="0" value={form.stock || ''} onChange={e => setForm({...form, stock: parseFloat(e.target.value) || 0})} />
-                </div>
+                {editingId ? (
+                  <div>
+                    <label className="text-sm font-medium mb-1 block">Estoque atual</label>
+                    <p className="input-pdv bg-muted/50 text-muted-foreground tabular-nums">{form.stock} {form.unit}</p>
+                    <p className="text-[11px] text-muted-foreground mt-1">Para alterar, use Movimentar estoque.</p>
+                  </div>
+                ) : (
+                  <div>
+                    <label className="text-sm font-medium mb-1 block">Qtd. Inicial</label>
+                    <input className="input-pdv" type="number" step={form.unit === 'un' ? 1 : 0.1} min="0" value={form.stock || ''} onChange={e => setForm({...form, stock: parseFloat(e.target.value) || 0})} />
+                  </div>
+                )}
                 <div>
                   <label className="text-sm font-medium mb-1 block">Estoque Mínimo</label>
                   <input className="input-pdv" type="number" step="1" min="0" value={form.minStock || ''} onChange={e => setForm({...form, minStock: parseFloat(e.target.value) || 0})} />
@@ -291,21 +307,16 @@ export default function EstoquePage() {
         </div>
       )}
 
-      {/* Stock Entry Modal */}
-      {stockEntryProduct && (
-        <div className="fixed inset-0 bg-foreground/30 z-50 flex items-center justify-center p-4 animate-fade-in" onClick={() => setStockEntryProduct(null)}>
-          <div className="card-pdv p-6 w-full max-w-sm space-y-4 animate-fade-in-up" onClick={e => e.stopPropagation()}>
-            <h3 className="text-lg font-bold">Entrada de Estoque</h3>
-            <p className="text-sm text-muted-foreground">{stockEntryProduct.name} — Atual: {stockEntryProduct.stock} {stockEntryProduct.unit}</p>
-            <div>
-              <label className="text-sm font-medium mb-1 block">Quantidade a adicionar</label>
-              <input className="input-pdv" type="number" step={stockEntryProduct.unit === 'un' ? 1 : 0.1} min="0" value={stockEntryQty || ''} onChange={e => setStockEntryQty(parseFloat(e.target.value) || 0)} autoFocus />
-            </div>
-            <button onClick={handleStockEntry} disabled={stockEntryQty <= 0} className="btn-pdv-primary w-full">
-              Confirmar Entrada
-            </button>
-          </div>
-        </div>
+      {movementProduct && (
+        <StockMovementDialog
+          product={movementProduct}
+          onClose={() => setMovementProduct(null)}
+          onDone={reload}
+        />
+      )}
+
+      {historyProduct && (
+        <StockHistoryDialog product={historyProduct} onClose={() => setHistoryProduct(null)} />
       )}
 
       {/* Import Modal */}

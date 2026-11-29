@@ -1,8 +1,9 @@
 import { useState, useEffect, useMemo } from 'react';
-import { ArrowLeft, ArrowDownCircle, ArrowUpCircle, Filter, X, Search, Eye, EyeOff, Trash2 } from 'lucide-react';
+import { ArrowLeft, ArrowDownCircle, ArrowUpCircle, Filter, X, Search, Eye, EyeOff, Ban } from 'lucide-react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import type { Customer, Sale } from '@/types/pdv';
-import { getCustomers, getSales, getDebtPayments, getSaleAdjustments, getCustomerDebt, getEffectiveSaleItems, getEffectiveSalePayments, getEffectiveSaleTotal, deleteSale, repairLocalSalesMissingItems } from '@/lib/store';
+import { getCustomers, getSales, getDebtPayments, getSaleAdjustments, getCustomerDebt, getEffectiveSaleItems, getEffectiveSalePayments, getEffectiveSaleTotal, repairLocalSalesMissingItems } from '@/lib/store';
+import CancelSaleDialog from '@/components/pdv/CancelSaleDialog';
 import { formatCurrency, formatDate, formatDateTime, paymentMethodLabels } from '@/lib/format';
 import PlanGate from '@/components/PlanGate';
 import { toast } from 'sonner';
@@ -43,6 +44,7 @@ function ExtratoContent() {
   const [selectedSale, setSelectedSale] = useState<Sale | null>(null);
   const [detailSale, setDetailSale] = useState<Sale | null>(null);
   const [localRefresh, setLocalRefresh] = useState(0);
+  const [cancellingSale, setCancellingSale] = useState<Sale | null>(null);
   const mask = (val: string) => hideValues ? '••••' : val;
 
   useEffect(() => { setCustomers(getCustomers()); }, []);
@@ -161,22 +163,17 @@ function ExtratoContent() {
 
   const handleDeleteSale = (transaction: Transaction) => {
     if (!transaction.saleId || transaction.type !== 'compra') return;
-
-    const confirmed = window.confirm('Remover esta venda do histórico do cliente?');
-    if (!confirmed) return;
-
-    const removed = deleteSale(transaction.saleId);
-    if (!removed) {
-      toast.error('Não foi possível remover a venda.');
+    const sale = getSales().find(s => s.id === transaction.saleId);
+    if (!sale) {
+      toast.error('Venda não encontrada.');
       return;
     }
+    setCancellingSale(sale);
+  };
 
-    if (selectedSale?.id === transaction.saleId) {
-      setSelectedSale(null);
-    }
-
+  const handleSaleCancelled = () => {
+    if (selectedSale?.id === cancellingSale?.id) setSelectedSale(null);
     setLocalRefresh(prev => prev + 1);
-    toast.success('Venda removida com sucesso.');
   };
 
   const filteredTransactions = useMemo(() => {
@@ -369,9 +366,9 @@ function ExtratoContent() {
                                   handleDeleteSale(t);
                                 }}
                                 className="w-8 h-8 rounded-lg flex items-center justify-center text-muted-foreground hover:text-destructive hover:bg-destructive/10 transition-all active:scale-95"
-                                title="Remover esta venda"
+                                title="Cancelar esta venda"
                               >
-                                <Trash2 className="w-4 h-4" />
+                                <Ban className="w-4 h-4" />
                               </button>
                             )}
                           </div>
@@ -433,6 +430,14 @@ function ExtratoContent() {
             </div>
           </div>
         </div>
+      )}
+
+      {cancellingSale && (
+        <CancelSaleDialog
+          sale={cancellingSale}
+          onClose={() => setCancellingSale(null)}
+          onCancelled={handleSaleCancelled}
+        />
       )}
     </div>
   );

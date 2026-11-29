@@ -19,6 +19,9 @@ export async function getStockEntriesFromSupabase(): Promise<StockEntry[]> {
         created_at
       `)
       .eq('user_id', userId)
+      // Só entradas manuais; vendas e cancelamentos também viram movimentação.
+      .or('origin.is.null,origin.in.(entrada,inicial)')
+      .gt('quantity', 0)
       .order('created_at', { ascending: false })
       .limit(500)
 

@@ -1,9 +1,10 @@
 import { useState, useMemo, useRef, useEffect } from 'react';
 import { Eye, X, Clock, Receipt, Pencil, Search, Filter, RotateCcw, Printer } from 'lucide-react';
 import type { Sale, PaymentMethod } from '@/types/pdv';
-import { getSales, getAdjustmentsForSale, getEffectiveSalePayments, getEffectiveSaleTotal, getEffectiveSaleItems, getOpenCashRegister, deleteSale, repairLocalSalesMissingItems } from '@/lib/store';
+import { getAllSales, getAdjustmentsForSale, getEffectiveSalePayments, getEffectiveSaleTotal, getEffectiveSaleItems, getOpenCashRegister, isSaleCancelled, repairLocalSalesMissingItems } from '@/lib/store';
 import { formatCurrency, paymentMethodLabels } from '@/lib/format';
 import SaleEditDialog from './SaleEditDialog';
+import CancelSaleDialog from './CancelSaleDialog';
 import ReceiptPrint, { printReceipt } from './ReceiptPrint';
 import { toast } from 'sonner';
 
@@ -54,6 +55,7 @@ export default function SalesHistory({ refreshKey }: Props) {
   const [editingSale, setEditingSale] = useState<Sale | null>(null);
   const [localRefresh, setLocalRefresh] = useState(0);
   const [printingSale, setPrintingSale] = useState<Sale | null>(null);
+  const [cancellingSale, setCancellingSale] = useState<Sale | null>(null);
   const receiptRef = useRef<HTMLDivElement>(null);
   const [customerSearch, setCustomerSearch] = useState('');
   const [minValue, setMinValue] = useState('');
@@ -82,7 +84,7 @@ export default function SalesHistory({ refreshKey }: Props) {
     if (getEffectiveSaleItems(selectedSale).length > 0) return;
 
     repairLocalSalesMissingItems({ saleId: selectedSale.id }).then(() => {
-      const updated = getSales().find(s => s.id === selectedSale.id);
+      const updated = getAllSales().find(s => s.id === selectedSale.id);
       if (updated) {
         setDetailSale(updated);
         setLocalRefresh(k => k + 1);
@@ -93,7 +95,7 @@ export default function SalesHistory({ refreshKey }: Props) {
   const openRegisterOpenedAt = getOpenCashRegister()?.openedAt;
 
   const todaySales = useMemo(() => {
-    const allSales = getSales();
+    const allSales = getAllSales();
     const start = openRegisterOpenedAt ? new Date(openRegisterOpenedAt) : (() => {
       const today = new Date();
       today.setHours(0, 0, 0, 0);
@@ -147,42 +149,28 @@ export default function SalesHistory({ refreshKey }: Props) {
   };
 
   const handleCancelSale = (sale: Sale) => {
-    const currentTotal = getEffectiveSaleTotal(sale);
-    const isDebtPayment = isDebtPaymentSale(sale);
-    if (currentTotal <= 0.01) {
-      toast.info(isDebtPayment ? 'Esse recebimento ja foi excluido.' : 'Essa venda ja esta cancelada.');
+    if (isSaleCancelled(sale) || getEffectiveSaleTotal(sale) <= 0.01) {
+      toast.info(isDebtPaymentSale(sale) ? 'Esse recebimento já foi cancelado.' : 'Essa venda já está cancelada.');
       return;
     }
+    setCancellingSale(sale);
+  };
 
-    const confirmed = window.confirm(
-      isDebtPayment
-        ? 'Excluir este recebimento? O pagamento sera removido do historico e do extrato do cliente.'
-        : 'Cancelar esta venda? O estoque sera devolvido e a venda sera removida do historico.'
-    );
-    if (!confirmed) return;
-
-    const removed = deleteSale(sale.id);
-    if (!removed) {
-      toast.error(isDebtPayment ? 'Nao foi possivel excluir o recebimento.' : 'Nao foi possivel cancelar a venda.');
-      return;
-    }
-
-    if (selectedSale?.id === sale.id) {
-      setSelectedSale(null);
-    }
+  const handleCancelled = () => {
+    if (selectedSale?.id === cancellingSale?.id) setSelectedSale(null);
     setLocalRefresh(k => k + 1);
-    toast.success(isDebtPayment ? 'Recebimento excluido com sucesso.' : 'Venda cancelada com sucesso.');
   };
 
   const daySummary = useMemo(() => {
-    const totalSold = todaySales.reduce((a, s) => a + (isDebtPaymentSale(s) ? 0 : getEffectiveSaleTotal(s)), 0);
-    const totalFiado = todaySales.reduce((a, s) => {
+    const validSales = todaySales.filter(s => !isSaleCancelled(s));
+    const totalSold = validSales.reduce((a, s) => a + (isDebtPaymentSale(s) ? 0 : getEffectiveSaleTotal(s)), 0);
+    const totalFiado = validSales.reduce((a, s) => {
       if (isDebtPaymentSale(s)) return a;
       return a + getEffectiveSalePayments(s)
         .filter(p => p.method === 'fiado')
         .reduce((acc, p) => acc + p.amount, 0);
     }, 0);
-    return { totalSold, count: todaySales.length, totalFiado };
+    return { totalSold, count: validSales.length, totalFiado };
   }, [todaySales]);
 
   return (
@@ -286,9 +274,9 @@ export default function SalesHistory({ refreshKey }: Props) {
                 const isAdjusted = adjustments.length > 0;
                 const isDebtPayment = isDebtPaymentSale(sale);
                 const effectiveTotal = isAdjusted ? getEffectiveSaleTotal(sale) : sale.total;
-                const isCanceled = effectiveTotal <= 0.01;
+                const isCanceled = isSaleCancelled(sale) || effectiveTotal <= 0.01;
                 return (
-                  <tr key={sale.id} className="hover:bg-muted/30 transition-colors">
+                  <tr key={sale.id} className={`hover:bg-muted/30 transition-colors ${isSaleCancelled(sale) ? 'opacity-60' : ''}`}>
                     <td className="px-3 py-2.5 tabular-nums text-muted-foreground">
                       {filtered.length - idx}
                       {isDebtPayment && (
@@ -298,7 +286,12 @@ export default function SalesHistory({ refreshKey }: Props) {
                         <span className="ml-1 text-[10px] bg-warning/15 text-warning px-1.5 py-0.5 rounded font-semibold">Ajustada</span>
                       )}
                       {isCanceled && (
-                        <span className="ml-1 text-[10px] bg-destructive/15 text-destructive px-1.5 py-0.5 rounded font-semibold">Cancelada</span>
+                        <span
+                          className="ml-1 text-[10px] bg-destructive/15 text-destructive px-1.5 py-0.5 rounded font-semibold"
+                          title={sale.cancelReason ? `Motivo: ${sale.cancelReason}` : undefined}
+                        >
+                          Cancelada
+                        </span>
                       )}
                     </td>
                     <td className="px-3 py-2.5 tabular-nums">
@@ -310,7 +303,7 @@ export default function SalesHistory({ refreshKey }: Props) {
                     <td className="px-3 py-2.5">
                       {sale.customerName || <span className="text-muted-foreground">—</span>}
                     </td>
-                    <td className={`px-3 py-2.5 text-right font-bold tabular-nums ${effectiveTotal >= 200 ? 'text-primary' : ''}`}>
+                    <td className={`px-3 py-2.5 text-right font-bold tabular-nums ${isSaleCancelled(sale) ? 'line-through text-muted-foreground' : effectiveTotal >= 200 ? 'text-primary' : ''}`}>
                       {formatCurrency(effectiveTotal)}
                       {isAdjusted && effectiveTotal !== sale.total && (
                         <span className="block text-[10px] text-muted-foreground line-through">{formatCurrency(sale.total)}</span>
@@ -358,7 +351,7 @@ export default function SalesHistory({ refreshKey }: Props) {
                           onClick={() => handleCancelSale(sale)}
                           disabled={isCanceled}
                           className="w-7 h-7 rounded-lg flex items-center justify-center text-muted-foreground hover:text-destructive hover:bg-destructive/10 transition-all active:scale-95 disabled:opacity-40 disabled:cursor-not-allowed"
-                          title={isDebtPayment ? 'Excluir recebimento' : 'Cancelar venda'}
+                          title={isDebtPayment ? 'Cancelar recebimento' : 'Cancelar venda'}
                         >
                           <X className="w-3.5 h-3.5" />
                         </button>
@@ -387,6 +380,14 @@ export default function SalesHistory({ refreshKey }: Props) {
                 {new Date(detailSale.createdAt).toLocaleString('pt-BR')}
                 {detailSale.customerName && <span className="ml-2 font-medium text-foreground">• {detailSale.customerName}</span>}
               </div>
+              {isSaleCancelled(detailSale) && (
+                <div className="rounded-xl bg-destructive/10 text-destructive px-3 py-2 text-sm">
+                  <p className="font-semibold">
+                    Cancelada{detailSale.cancelledAt ? ` em ${new Date(detailSale.cancelledAt).toLocaleString('pt-BR')}` : ''}
+                  </p>
+                  {detailSale.cancelReason && <p>Motivo: {detailSale.cancelReason}</p>}
+                </div>
+              )}
 
               {/* Products */}
               <div className="space-y-1.5">
@@ -448,6 +449,15 @@ export default function SalesHistory({ refreshKey }: Props) {
           sale={editingSale}
           onClose={() => setEditingSale(null)}
           onSaved={() => setLocalRefresh(k => k + 1)}
+        />
+      )}
+
+      {cancellingSale && (
+        <CancelSaleDialog
+          sale={cancellingSale}
+          isDebtPayment={isDebtPaymentSale(cancellingSale)}
+          onClose={() => setCancellingSale(null)}
+          onCancelled={handleCancelled}
         />
       )}
 
