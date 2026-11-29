@@ -1,12 +1,13 @@
 import { ReactNode, useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
-import { ShoppingCart, Package, Users, BarChart3, Menu, X, Trophy, ShoppingBasket, Settings2, Archive, FileText, CalendarClock, LogOut } from 'lucide-react';
+import { ShoppingCart, Package, Users, BarChart3, Menu, X, Trophy, ShoppingBasket, Settings2, Archive, FileText, CalendarClock, LogOut, LayoutDashboard } from 'lucide-react';
 import { getSystemName } from '@/lib/store';
 import { useAuth } from '@/hooks/useAuth';
 import SyncStatus from '@/components/SyncStatus';
 
 const navItems = [
   { to: '/', label: 'Caixa', icon: ShoppingCart },
+  { to: '/painel', label: 'Painel', icon: LayoutDashboard },
   { to: '/estoque', label: 'Estoque', icon: Package },
   { to: '/clientes', label: 'Clientes', icon: Users },
   { to: '/extrato', label: 'Extrato', icon: FileText },

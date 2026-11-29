@@ -31,10 +31,29 @@ export interface PaymentEntry {
   amount: number;
 }
 
+export interface SaleItem {
+  productId: string;
+  productName: string;
+  quantity: number;
+  unitPrice: number;
+  /** Valor do item já com o desconto do item. */
+  subtotal: number;
+  /** Desconto do item em % (0 a 100). */
+  discount?: number;
+  /** Custo unitário do produto no momento da venda (para o lucro não mudar quando o custo muda). */
+  unitCost?: number;
+}
+
 export interface Sale {
   id: string;
-  items: { productId: string; productName: string; quantity: number; unitPrice: number; subtotal: number }[];
+  items: SaleItem[];
   total: number;
+  /** Soma dos itens (já com desconto de item), antes do desconto e do acréscimo da venda. */
+  subtotal?: number;
+  /** Desconto na venda inteira, em R$. total = subtotal - discountAmount + surchargeAmount. */
+  discountAmount?: number;
+  /** Acréscimo na venda (taxa de entrega, juros do cartão), em R$. */
+  surchargeAmount?: number;
   payments: PaymentEntry[];
   /** @deprecated use payments array */
   paymentMethod: PaymentMethod;
@@ -111,7 +130,7 @@ export interface StockMovement {
 export interface SaleAdjustment {
   id: string;
   saleId: string;
-  items: { productId: string; productName: string; quantity: number; unitPrice: number; subtotal: number }[];
+  items: SaleItem[];
   previousTotal: number;
   newTotal: number;
   difference: number;

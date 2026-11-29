@@ -103,6 +103,9 @@ beforeAll(async () => {
   const phase1 = read("supabase/migrations/20261130_phase1_server_operations.sql");
   await db.exec(phase1);
   await db.exec(phase1); // precisa poder rodar de novo sem erro
+  const phase2 = read("supabase/migrations/20261201_phase2_sale_discounts_costs.sql");
+  await db.exec(phase2);
+  await db.exec(phase2);
 
   await db.exec(`
     grant usage on schema public to authenticated, anon;
@@ -432,5 +435,57 @@ describe("pdv_customer_debts", () => {
       items: [], payments: [{ method: "dinheiro", amount: 10 }],
     })]);
     expect((await debts(USER_A))[customerId]).toBe(50);
+  });
+});
+
+describe("phase 2: discount, surcharge and cost", () => {
+  it("stores the sale discount, surcharge and each item's cost", async () => {
+    const productId = await createProduct(USER_A, 10);
+    const saleId = uuid();
+    await finalize(USER_A, {
+      id: saleId, total: 47, subtotal: 45, discountAmount: 3, surchargeAmount: 5, paymentMethod: "pix",
+      items: [{ productId, productName: "Café", quantity: 5, unitPrice: 10, subtotal: 45, discount: 10, unitCost: 6.5 }],
+      payments: [{ method: "pix", amount: 47 }],
+    });
+    const sale = await db.query<{ subtotal: string; discount_amount: string; surcharge_amount: string }>(
+      "select subtotal, discount_amount, surcharge_amount from sales where id = $1", [saleId]);
+    expect(sale.rows[0]).toMatchObject({ subtotal: "45.00", discount_amount: "3.00", surcharge_amount: "5.00" });
+    const item = await db.query<{ discount: string; unit_cost: string }>(
+      "select discount, unit_cost from sale_items where sale_id = $1", [saleId]);
+    expect(item.rows[0]).toMatchObject({ discount: "10.00", unit_cost: "6.50" });
+    expect(await stockOf(productId)).toBe(5);
+  });
+
+  it("keeps old app payloads working (no new fields)", async () => {
+    const saleId = uuid();
+    await finalize(USER_A, {
+      id: saleId, total: 8, paymentMethod: "dinheiro",
+      items: [{ productId: "manual_debt", productName: "X", quantity: 1, unitPrice: 8, subtotal: 8 }],
+      payments: [{ method: "dinheiro", amount: 8 }],
+    });
+    const sale = await db.query<{ subtotal: string | null; discount_amount: string }>(
+      "select subtotal, discount_amount from sales where id = $1", [saleId]);
+    expect(sale.rows[0]).toMatchObject({ subtotal: null, discount_amount: "0.00" });
+    const item = await db.query<{ unit_cost: string | null }>("select unit_cost from sale_items where sale_id = $1", [saleId]);
+    expect(item.rows[0].unit_cost).toBeNull();
+  });
+
+  it("stores the cost of edited items", async () => {
+    const productId = await createProduct(USER_A, 10);
+    const saleId = uuid();
+    await finalize(USER_A, {
+      id: saleId, total: 10, paymentMethod: "dinheiro",
+      items: [{ productId, productName: "A", quantity: 1, unitPrice: 10, subtotal: 10, unitCost: 4 }],
+      payments: [{ method: "dinheiro", amount: 10 }],
+    });
+    const adjustmentId = uuid();
+    await rpc(USER_A, "select pdv_adjust_sale($1::jsonb)", [JSON.stringify({
+      id: adjustmentId, saleId, previousTotal: 10, newTotal: 20, difference: 10, reason: "x",
+      items: [{ productId, productName: "A", quantity: 2, unitPrice: 10, subtotal: 20, unitCost: 4 }],
+      payments: [{ method: "dinheiro", amount: 20 }],
+    })]);
+    const item = await db.query<{ unit_cost: string }>("select unit_cost from adjustment_items where adjustment_id = $1", [adjustmentId]);
+    expect(item.rows[0].unit_cost).toBe("4.00");
+    expect(await stockOf(productId)).toBe(8);
   });
 });

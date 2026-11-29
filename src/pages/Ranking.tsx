@@ -1,6 +1,7 @@
 import { useState, useMemo } from 'react';
 import { Trophy, BarChart3, List } from 'lucide-react';
-import { getSales } from '@/lib/store';
+import { getSales, getReportHelpers } from '@/lib/store';
+import { buildSalesReport } from '@/lib/reports';
 import { formatCurrency } from '@/lib/format';
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer } from 'recharts';
 import PlanGate from '@/components/PlanGate';
@@ -40,15 +41,9 @@ function RankingContent() {
 
   const topProducts = useMemo(() => {
     const filtered = sales.filter(s => new Date(s.createdAt) >= periodStart);
-    const map: Record<string, { name: string; qty: number; total: number }> = {};
-    filtered.forEach(s => {
-      s.items.filter(item => item.productId !== 'import').forEach(item => {
-        if (!map[item.productId]) map[item.productId] = { name: item.productName, qty: 0, total: 0 };
-        map[item.productId].qty += item.quantity;
-        map[item.productId].total += item.subtotal;
-      });
-    });
-    return Object.values(map).sort((a, b) => b.total - a.total).slice(0, 10);
+    return buildSalesReport(filtered, getReportHelpers()).products
+      .slice(0, 10)
+      .map(p => ({ name: p.name, qty: +p.quantity.toFixed(3), total: p.revenue }));
   }, [sales, periodStart]);
 
   return (

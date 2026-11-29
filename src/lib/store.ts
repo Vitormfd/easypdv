@@ -21,6 +21,7 @@ import {
   type OutboxEffects,
 } from './outbox';
 import { getDebtSnapshot, getLocalOnly, isLocalOnly, removeLocalOnly } from './sync-state';
+import type { ReportHelpers } from './reports';
 
 // Inicializa sync em background
 initializeSync();
@@ -990,6 +991,19 @@ export function setAutoPrintEnabled(enabled: boolean) {
   storage.setItem('pdv_auto_print', enabled ? 'true' : 'false');
 }
 
+/**
+ * Desconto máximo permitido no caixa, em % do valor (vale para o desconto do
+ * item e para o da venda). 100 = sem limite.
+ */
+export function getMaxDiscountPercent(): number {
+  const value = parseFloat(storage.getItem('pdv_max_discount_percent') ?? '');
+  return Number.isFinite(value) ? Math.min(100, Math.max(0, value)) : 100;
+}
+
+export function setMaxDiscountPercent(percent: number) {
+  storage.setItem('pdv_max_discount_percent', String(Math.min(100, Math.max(0, percent))));
+}
+
 export function isBackupOnCloseEnabled(): boolean {
   return storage.getItem('pdv_backup_on_close') !== 'false';
 }
@@ -1002,4 +1016,17 @@ export function getOpenRegisterTotals() {
   const register = getOpenCashRegister();
   if (!register) return null;
   return { register, ...computeRegisterTotals(register) };
+}
+
+// ---- Relatórios ----
+
+/** Funções que o relatório usa para ler cada venda já com as edições. */
+export function getReportHelpers(): ReportHelpers {
+  const costById = new Map(getProducts().map(p => [p.id, p.cost]));
+  return {
+    items: getLatestSaleItems,
+    total: getEffectiveSaleTotal,
+    payments: getEffectiveSalePayments,
+    currentCost: (productId: string) => costById.get(productId),
+  };
 }

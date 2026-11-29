@@ -88,6 +88,8 @@ function mapItems(rows: any[] | null | undefined): Sale['items'] {
     quantity: num(i.quantity),
     unitPrice: num(i.unit_price),
     subtotal: num(i.subtotal),
+    ...(i.discount != null && num(i.discount) > 0 ? { discount: num(i.discount) } : {}),
+    ...(i.unit_cost != null ? { unitCost: num(i.unit_cost) } : {}),
   }))
 }
 
@@ -116,6 +118,9 @@ export function mapSaleRow(row: any): Sale {
     fiadoAmount,
     isDebtPayment: typeof row.is_debt_payment === 'boolean' ? row.is_debt_payment : legacyDebtPayment,
     createdAt: row.created_at,
+    ...(row.subtotal != null ? { subtotal: num(row.subtotal) } : {}),
+    ...(num(row.discount_amount) > 0 ? { discountAmount: num(row.discount_amount) } : {}),
+    ...(num(row.surcharge_amount) > 0 ? { surchargeAmount: num(row.surcharge_amount) } : {}),
     status: row.status === 'cancelled' ? 'cancelled' : 'completed',
     cancelledAt: row.cancelled_at ?? undefined,
     cancelReason: row.cancel_reason ?? undefined,
@@ -280,6 +285,8 @@ function saleItemsPayload(items: Sale['items']) {
     quantity: item.quantity,
     unitPrice: item.unitPrice,
     subtotal: item.subtotal,
+    discount: item.discount ?? 0,
+    unitCost: item.unitCost ?? null,
   }))
 }
 
@@ -313,6 +320,9 @@ export async function executeOutboxOp(op: OutboxOp): Promise<unknown> {
           id: op.sale.id,
           createdAt: op.sale.createdAt,
           total: op.sale.total,
+          subtotal: op.sale.subtotal ?? null,
+          discountAmount: op.sale.discountAmount ?? 0,
+          surchargeAmount: op.sale.surchargeAmount ?? 0,
           paymentMethod: op.sale.paymentMethod,
           customerId: op.sale.customerId ?? null,
           customerName: op.sale.customerName ?? null,
@@ -455,7 +465,8 @@ export async function executeOutboxOp(op: OutboxOp): Promise<unknown> {
 const SALE_SELECT = `
   id, total, payment_method, customer_id, customer_name, created_at, updated_at,
   fiado_amount, status, cancelled_at, cancel_reason, is_debt_payment,
-  sale_items(product_id, product_name, quantity, unit_price, subtotal),
+  subtotal, discount_amount, surcharge_amount,
+  sale_items(product_id, product_name, quantity, unit_price, subtotal, discount, unit_cost),
   sale_payments(method, amount)
 `
 
@@ -528,7 +539,7 @@ export async function fetchAdjustmentsInsertedSince(userId: string, cursor: stri
       .from('sale_adjustments')
       .select(`
         id, sale_id, previous_total, new_total, difference, reason, created_at, inserted_at,
-        adjustment_items(product_id, product_name, quantity, unit_price, subtotal),
+        adjustment_items(product_id, product_name, quantity, unit_price, subtotal, discount, unit_cost),
         adjustment_payments(method, amount)
       `)
       .eq('user_id', userId)

@@ -10,6 +10,7 @@ import Clientes from "./pages/Clientes";
 import Ranking from "./pages/Ranking";
 import Reposicao from "./pages/Reposicao";
 import Relatorios from "./pages/Relatorios";
+import Painel from "./pages/Painel";
 import Caixas from "./pages/Caixas";
 import ExtratoCliente from "./pages/ExtratoCliente";
 import Validade from "./pages/Validade";
@@ -43,6 +44,7 @@ const App = () => (
                 <Layout>
                   <Routes>
                     <Route path="/" element={<PDV />} />
+                    <Route path="/painel" element={<Painel />} />
                     <Route path="/estoque" element={<Estoque />} />
                     <Route path="/clientes" element={<Clientes />} />
                     <Route path="/extrato" element={<ExtratoCliente />} />

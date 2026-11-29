@@ -17,6 +17,10 @@ const ReceiptPrint = forwardRef<HTMLDivElement, Props>(({ sale, marketName }, re
   const timeStr = date.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
   const effectivePayments = getEffectiveSalePayments(sale);
   const effectiveTotal = getEffectiveSaleTotal(sale);
+  const items = getEffectiveSaleItems(sale);
+  const itemsTotal = items.reduce((acc, item) => acc + item.subtotal, 0);
+  const discount = sale.discountAmount ?? 0;
+  const surcharge = sale.surchargeAmount ?? 0;
 
   return (
     <div ref={ref} className="receipt-print" style={{ display: 'none' }}>
@@ -56,7 +60,7 @@ const ReceiptPrint = forwardRef<HTMLDivElement, Props>(({ sale, marketName }, re
 
       <div className="r-line" />
 
-      {getEffectiveSaleItems(sale).map((item, i) => (
+      {items.map((item, i) => (
         <div key={i}>
           <div className="r-row">
             <span className="r-item-name">{item.productName}</span>
@@ -64,11 +68,20 @@ const ReceiptPrint = forwardRef<HTMLDivElement, Props>(({ sale, marketName }, re
           </div>
           <div className="r-item-detail">
             {item.quantity} x {formatCurrency(item.unitPrice)}
+            {item.discount ? ` (-${item.discount}%)` : ''}
           </div>
         </div>
       ))}
 
       <div className="r-line" />
+
+      {(discount > 0 || surcharge > 0) && (
+        <div style={{ fontSize: '11px' }}>
+          <div className="r-row"><span>Subtotal</span><span>{formatCurrency(itemsTotal)}</span></div>
+          {discount > 0 && <div className="r-row"><span>Desconto</span><span>-{formatCurrency(discount)}</span></div>}
+          {surcharge > 0 && <div className="r-row"><span>Acréscimo</span><span>+{formatCurrency(surcharge)}</span></div>}
+        </div>
+      )}
 
       <div className="r-row r-total">
         <span>TOTAL</span>

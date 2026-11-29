@@ -1,6 +1,7 @@
 import { useState, useMemo } from 'react';
 import { CalendarDays, TrendingUp, DollarSign, CreditCard, Package, ShoppingCart, Percent, BarChart2 } from 'lucide-react';
-import { getSales, getProducts } from '@/lib/store';
+import { getSales, getReportHelpers } from '@/lib/store';
+import { buildSalesReport } from '@/lib/reports';
 import { formatCurrency, paymentMethodLabels } from '@/lib/format';
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, PieChart, Pie, Cell } from 'recharts';
 import PlanGate from '@/components/PlanGate';
@@ -43,106 +44,31 @@ function RelatoriosContent() {
     return sales.filter(s => new Date(s.createdAt) >= start);
   }, [sales, period, customStart, customEnd]);
 
-  const totalRevenue = filteredSales.reduce((acc, s) => acc + s.total, 0);
-  const totalSalesCount = filteredSales.length;
+  const report = useMemo(() => buildSalesReport(filteredSales, getReportHelpers()), [filteredSales]);
 
-  const products = getProducts();
-  const estimatedProfit = useMemo(() => {
-    let profit = 0;
-    filteredSales.forEach(sale => {
-      sale.items.forEach(item => {
-        const p = products.find(pr => pr.id === item.productId);
-        if (p) profit += (item.unitPrice - p.cost) * item.quantity;
+  const paymentBreakdown = useMemo(() =>
+    Object.entries(report.byPayment)
+      .filter(([, value]) => (value ?? 0) > 0)
+      .map(([method, value]) => ({ name: paymentMethodLabels[method] || method, value: value ?? 0 })),
+  [report]);
+
+  const topProducts = report.products.slice(0, 10);
+  const productRevenue = report.products.reduce((acc, p) => acc + p.revenue, 0);
+  const productProfit = report.products.reduce((acc, p) => acc + p.profit, 0);
+  const productReport = {
+    revenue: productRevenue,
+    cogs: report.cogs,
+    profit: productProfit,
+    margin: productRevenue > 0 ? (productProfit / productRevenue) * 100 : 0,
+    topByProfit: report.products.slice().sort((a, b) => b.profit - a.profit).slice(0, 10),
+  };
+
+  const dailyData = period === 'today'
+    ? []
+    : report.daily.map(({ date, revenue }) => {
+        const [, month, day] = date.split('-');
+        return { day: `${Number(day)}/${Number(month)}`, total: revenue };
       });
-    });
-    return profit;
-  }, [filteredSales, products]);
-
-  // Payment breakdown from payments array (multi-payment aware)
-  const paymentBreakdown = useMemo(() => {
-    const breakdown: Record<string, number> = {};
-    filteredSales.forEach(s => {
-      if (s.payments && s.payments.length > 0) {
-        s.payments.forEach(p => {
-          breakdown[p.method] = (breakdown[p.method] || 0) + p.amount;
-        });
-      } else {
-        // Legacy single payment
-        breakdown[s.paymentMethod] = (breakdown[s.paymentMethod] || 0) + s.total;
-      }
-    });
-    return Object.entries(breakdown).map(([method, total]) => ({
-      name: paymentMethodLabels[method] || method,
-      value: total,
-    }));
-  }, [filteredSales]);
-
-  // Revenue excluding fiado (actually received)
-  const receivedRevenue = useMemo(() => {
-    let received = 0;
-    filteredSales.forEach(s => {
-      if (s.payments && s.payments.length > 0) {
-        s.payments.forEach(p => {
-          if (p.method !== 'fiado') received += p.amount;
-        });
-      } else if (s.paymentMethod !== 'fiado') {
-        received += s.total;
-      }
-    });
-    return received;
-  }, [filteredSales]);
-
-  const topProducts = useMemo(() => {
-    const productMap: Record<string, { name: string; qty: number; total: number }> = {};
-    filteredSales.forEach(s => {
-      s.items.filter(item => item.productId !== 'import').forEach(item => {
-        if (!productMap[item.productId]) {
-          productMap[item.productId] = { name: item.productName, qty: 0, total: 0 };
-        }
-        productMap[item.productId].qty += item.quantity;
-        productMap[item.productId].total += item.subtotal;
-      });
-    });
-    return Object.values(productMap).sort((a, b) => b.total - a.total).slice(0, 10);
-  }, [filteredSales]);
-
-  const productReport = useMemo(() => {
-    let revenue = 0;
-    let cogs = 0;
-    let totalQty = 0;
-    const byProduct: Record<string, { name: string; qty: number; revenue: number; cogs: number; profit: number }> = {};
-    filteredSales.forEach(sale => {
-      sale.items.filter(item => item.productId !== 'import').forEach(item => {
-        const p = products.find(pr => pr.id === item.productId);
-        const cost = p ? p.cost * item.quantity : 0;
-        revenue += item.subtotal;
-        cogs += cost;
-        totalQty += item.quantity;
-        if (!byProduct[item.productId]) {
-          byProduct[item.productId] = { name: item.productName, qty: 0, revenue: 0, cogs: 0, profit: 0 };
-        }
-        byProduct[item.productId].qty += item.quantity;
-        byProduct[item.productId].revenue += item.subtotal;
-        byProduct[item.productId].cogs += cost;
-        byProduct[item.productId].profit += item.subtotal - cost;
-      });
-    });
-    const profit = revenue - cogs;
-    const margin = revenue > 0 ? (profit / revenue) * 100 : 0;
-    const topByProfit = Object.values(byProduct).sort((a, b) => b.profit - a.profit).slice(0, 10);
-    return { revenue, cogs, profit, margin, totalQty, topByProfit };
-  }, [filteredSales, products]);
-
-  const dailyData = useMemo(() => {
-    if (period === 'today') return [];
-    const dayMap: Record<string, number> = {};
-    filteredSales.forEach(s => {
-      const d = new Date(s.createdAt);
-      const key = `${d.getDate()}/${d.getMonth() + 1}`;
-      dayMap[key] = (dayMap[key] || 0) + s.total;
-    });
-    return Object.entries(dayMap).map(([day, total]) => ({ day, total }));
-  }, [filteredSales, period]);
 
   return (
     <div className="space-y-6 animate-fade-in">
@@ -193,10 +119,10 @@ function RelatoriosContent() {
       {/* KPI Cards */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
         {[
-          { label: 'Faturamento', value: formatCurrency(totalRevenue), icon: TrendingUp, color: 'text-primary' },
-          { label: 'Recebido', value: formatCurrency(receivedRevenue), icon: DollarSign, color: 'text-success' },
-          { label: 'Lucro Estimado', value: formatCurrency(estimatedProfit), icon: CalendarDays, color: 'text-accent' },
-          { label: 'Ticket Médio', value: formatCurrency(totalSalesCount > 0 ? totalRevenue / totalSalesCount : 0), icon: CreditCard, color: 'text-secondary' },
+          { label: 'Faturamento', value: formatCurrency(report.revenue), hint: `${report.salesCount} venda(s), sem recebimentos de fiado`, icon: TrendingUp, color: 'text-primary' },
+          { label: 'Recebido', value: formatCurrency(report.received), hint: `Vendas ${formatCurrency(report.receivedFromSales)} + fiado recebido ${formatCurrency(report.receivedFromDebts)}`, icon: DollarSign, color: 'text-success' },
+          { label: 'Lucro Bruto', value: formatCurrency(report.grossProfit), hint: report.itemsWithCurrentCost > 0 ? `${report.itemsWithCurrentCost} item(ns) antigo(s) com custo atual` : 'Com o custo do dia da venda', icon: CalendarDays, color: 'text-accent' },
+          { label: 'Ticket Médio', value: formatCurrency(report.averageTicket), hint: 'Faturamento ÷ vendas', icon: CreditCard, color: 'text-secondary' },
         ].map((kpi, i) => (
           <div key={i} className="card-pdv p-4" style={{ animationDelay: `${i * 80}ms` }}>
             <div className="flex items-center gap-2 mb-2">
@@ -204,6 +130,21 @@ function RelatoriosContent() {
               <span className="text-xs text-muted-foreground font-medium uppercase">{kpi.label}</span>
             </div>
             <p className="text-xl font-extrabold tabular-nums">{kpi.value}</p>
+            <p className="text-[11px] text-muted-foreground mt-1">{kpi.hint}</p>
+          </div>
+        ))}
+      </div>
+
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+        {[
+          { label: 'Vendido no fiado', value: formatCurrency(report.fiadoGiven) },
+          { label: 'Fiado recebido', value: `${formatCurrency(report.receivedFromDebts)} (${report.debtPaymentsCount})` },
+          { label: 'Descontos concedidos', value: formatCurrency(report.discounts) },
+          { label: 'Acréscimos', value: formatCurrency(report.surcharges) },
+        ].map((kpi, i) => (
+          <div key={i} className="rounded-xl border border-border bg-card px-4 py-3">
+            <p className="text-xs text-muted-foreground font-medium uppercase">{kpi.label}</p>
+            <p className="text-base font-bold tabular-nums">{kpi.value}</p>
           </div>
         ))}
       </div>
@@ -239,7 +180,7 @@ function RelatoriosContent() {
                     <span className="text-muted-foreground mr-2">{i + 1}.</span>
                     {p.name}
                   </span>
-                  <span className="font-semibold tabular-nums ml-2">{formatCurrency(p.total)}</span>
+                  <span className="font-semibold tabular-nums ml-2">{formatCurrency(p.revenue)}</span>
                 </div>
               ))}
             </div>
@@ -289,9 +230,9 @@ function RelatoriosContent() {
                     <tr key={i} className="border-b border-border/50 hover:bg-muted/30 transition-colors">
                       <td className="py-2 pr-4 text-muted-foreground">{i + 1}</td>
                       <td className="py-2 pr-4 font-medium truncate max-w-[160px]">{p.name}</td>
-                      <td className="py-2 pr-4 text-right tabular-nums">{p.qty}</td>
+                      <td className="py-2 pr-4 text-right tabular-nums">{+p.quantity.toFixed(3)}</td>
                       <td className="py-2 pr-4 text-right tabular-nums">{formatCurrency(p.revenue)}</td>
-                      <td className="py-2 pr-4 text-right tabular-nums text-destructive">{formatCurrency(p.cogs)}</td>
+                      <td className="py-2 pr-4 text-right tabular-nums text-destructive">{formatCurrency(p.cost)}</td>
                       <td className="py-2 pr-4 text-right tabular-nums text-success font-semibold">{formatCurrency(p.profit)}</td>
                       <td className="py-2 text-right tabular-nums">{p.revenue > 0 ? ((p.profit / p.revenue) * 100).toFixed(1) : '0.0'}%</td>
                     </tr>

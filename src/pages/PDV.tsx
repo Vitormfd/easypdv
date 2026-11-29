@@ -1,7 +1,8 @@
 import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import { Search, Plus, Minus, Trash2, ShoppingCart, DollarSign, Smartphone, CreditCard, BookOpen, Check, Wallet, AlertTriangle, Printer, PlusCircle, Percent } from 'lucide-react';
 import type { CartItem, PaymentMethod, PaymentEntry, Customer, Product, ProductUnit } from '@/types/pdv';
-import { getProducts, saveSale, getCustomers, getCustomerDebt, getOpenCashRegister, saveProduct, isAutoPrintEnabled, setAutoPrintEnabled as persistAutoPrintEnabled, findProductConflict, generateProductCode } from '@/lib/store';
+import { getProducts, saveSale, getCustomers, getCustomerDebt, getOpenCashRegister, saveProduct, isAutoPrintEnabled, setAutoPrintEnabled as persistAutoPrintEnabled, findProductConflict, generateProductCode, getMaxDiscountPercent } from '@/lib/store';
+import { clampItemDiscount, computeSaleTotals } from '@/lib/sale-totals';
 import { formatCurrency, paymentMethodLabels } from '@/lib/format';
 import { playSaleSound, playBeepSound } from '@/lib/sounds';
 import { validateFiadoSale } from '@/lib/credit';
@@ -12,13 +13,18 @@ import CashRegisterBar from '@/components/pdv/CashRegisterBar';
 import ReceiptPrint, { printReceipt } from '@/components/pdv/ReceiptPrint';
 import type { Sale } from '@/types/pdv';
 
-const paymentMethods: { method: PaymentMethod; label: string; icon: typeof DollarSign }[] = [
-  { method: 'dinheiro', label: 'Dinheiro', icon: DollarSign },
-  { method: 'pix', label: 'PIX', icon: Smartphone },
-  { method: 'cartao_credito', label: 'Crédito', icon: CreditCard },
-  { method: 'cartao_debito', label: 'Débito', icon: Wallet },
-  { method: 'fiado', label: 'Fiado', icon: BookOpen },
+const paymentMethods: { method: PaymentMethod; label: string; icon: typeof DollarSign; shortcut: string }[] = [
+  { method: 'dinheiro', label: 'Dinheiro', icon: DollarSign, shortcut: 'F5' },
+  { method: 'pix', label: 'PIX', icon: Smartphone, shortcut: 'F6' },
+  { method: 'cartao_debito', label: 'Débito', icon: Wallet, shortcut: 'F7' },
+  { method: 'cartao_credito', label: 'Crédito', icon: CreditCard, shortcut: 'F8' },
+  { method: 'fiado', label: 'Fiado', icon: BookOpen, shortcut: 'F9' },
 ];
+
+/** Atalhos de teclado das formas de pagamento. */
+const PAYMENT_SHORTCUTS: Record<string, PaymentMethod> = Object.fromEntries(
+  paymentMethods.map(p => [p.shortcut, p.method])
+);
 
 export default function PDVPage() {
   const getInitialHideRegisterValues = () => localStorage.getItem('pdv_hide_cash_values') === 'true';
@@ -48,6 +54,10 @@ export default function PDVPage() {
   const [quickForm, setQuickForm] = useState({ name: '', price: 0, barcode: '', unit: 'un' as ProductUnit });
   const [saleDiscount, setSaleDiscount] = useState(0);
   const [saleDiscountType, setSaleDiscountType] = useState<'percent' | 'fixed'>('percent');
+  const [saleSurcharge, setSaleSurcharge] = useState(0);
+  const cashTenderedRef = useRef<HTMLInputElement>(null);
+  const customerSearchRef = useRef<HTMLInputElement>(null);
+  const maxDiscountPercent = getMaxDiscountPercent();
   const [customerSearch, setCustomerSearch] = useState('');
   const searchRef = useRef<HTMLInputElement>(null);
   const receiptRef = useRef<HTMLDivElement>(null);
@@ -93,11 +103,16 @@ export default function PDVPage() {
       ).slice(0, 8)
     : [];
 
-  const cartSubtotal = cart.reduce((acc, item) => acc + item.subtotal, 0);
-  const saleDiscountAmount = saleDiscountType === 'percent'
-    ? +(cartSubtotal * (Math.min(100, Math.max(0, saleDiscount)) / 100)).toFixed(2)
-    : +Math.min(cartSubtotal, Math.max(0, saleDiscount)).toFixed(2);
-  const total = +(cartSubtotal - saleDiscountAmount).toFixed(2);
+  const totals = computeSaleTotals({
+    itemsSubtotal: cart.reduce((acc, item) => acc + item.subtotal, 0),
+    discountType: saleDiscountType,
+    discountValue: saleDiscount,
+    surcharge: saleSurcharge,
+    maxDiscountPercent,
+  });
+  const cartSubtotal = totals.subtotal;
+  const saleDiscountAmount = totals.discountAmount;
+  const total = totals.total;
   const totalPaid = payments.reduce((acc, p) => acc + p.amount, 0);
   const remaining = Math.max(0, +(total - totalPaid).toFixed(2));
   const hasFiado = payments.some(p => p.method === 'fiado');
@@ -202,7 +217,10 @@ export default function PDVPage() {
   };
 
   const updateDiscount = (productId: string, discount: number) => {
-    const d = Math.max(0, Math.min(100, discount));
+    const d = clampItemDiscount(discount, maxDiscountPercent);
+    if (discount > d && d === maxDiscountPercent) {
+      toast.error(`Desconto máximo permitido: ${maxDiscountPercent}%`);
+    }
     setCart(prev => prev.map(i =>
       i.product.id === productId
         ? { ...i, discount: d, subtotal: +(i.quantity * i.product.price * (1 - d / 100)).toFixed(2) }
@@ -215,6 +233,8 @@ export default function PDVPage() {
   };
 
   const addPayment = (method: PaymentMethod) => {
+    if (method === 'dinheiro') setTimeout(() => cashTenderedRef.current?.focus(), 0);
+    if (method === 'fiado') setTimeout(() => customerSearchRef.current?.focus(), 0);
     if (remaining <= 0) return;
     if (method === 'fiado') setShowCustomerSelect(true);
     setPayments(prev => {
@@ -284,8 +304,14 @@ export default function PDVPage() {
           quantity: i.quantity,
           unitPrice: i.product.price,
           subtotal: i.subtotal,
+          ...(i.discount > 0 ? { discount: i.discount } : {}),
+          // Custo no momento da venda: o lucro não muda quando o custo do produto mudar.
+          unitCost: i.product.cost ?? 0,
         })),
         total,
+        subtotal: cartSubtotal,
+        ...(saleDiscountAmount > 0 ? { discountAmount: saleDiscountAmount } : {}),
+        ...(totals.surchargeAmount > 0 ? { surchargeAmount: totals.surchargeAmount } : {}),
         payments,
         paymentMethod: primaryMethod,
         customerId: hasFiado ? selectedCustomer?.id : undefined,
@@ -326,6 +352,7 @@ export default function PDVPage() {
       setCreditWarning(null);
       setSaleDiscount(0);
       setSaleDiscountType('percent');
+      setSaleSurcharge(0);
       searchRef.current?.focus();
     }, 2000);
   };
@@ -364,9 +391,13 @@ export default function PDVPage() {
   const cartRef = useRef(cart);
   const remainingRef = useRef(remaining);
   const finalizeSaleRef = useRef(finalizeSale);
+  const addPaymentRef = useRef(addPayment);
+  const paymentsRef = useRef(payments);
   cartRef.current = cart;
   remainingRef.current = remaining;
   finalizeSaleRef.current = finalizeSale;
+  addPaymentRef.current = addPayment;
+  paymentsRef.current = payments;
 
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
@@ -376,6 +407,15 @@ export default function PDVPage() {
 
       if (e.key === 'F2') { e.preventDefault(); searchRef.current?.focus(); }
       if (e.key === 'F4' && cartRef.current.length > 0 && remainingRef.current <= 0.01) { e.preventDefault(); finalizeSaleRef.current(); }
+
+      // F5 Dinheiro, F6 PIX, F7 Débito, F8 Crédito, F9 Fiado (só com produtos no carrinho).
+      const shortcutMethod = PAYMENT_SHORTCUTS[e.key];
+      if (shortcutMethod && cartRef.current.length > 0) {
+        e.preventDefault();
+        const alreadyAdded = paymentsRef.current.some(p => p.method === shortcutMethod);
+        if (remainingRef.current > 0.01 || alreadyAdded) addPaymentRef.current(shortcutMethod);
+        return;
+      }
 
       // Weight mode shortcut: =
       if (e.key === '=' && (isSearchInput || !isOtherInput)) {
@@ -635,7 +675,7 @@ export default function PDVPage() {
               
               {/* Payment method buttons */}
               <div className="grid grid-cols-3 sm:grid-cols-5 gap-2">
-                {paymentMethods.map(({ method, label, icon: Icon }) => {
+                {paymentMethods.map(({ method, label, icon: Icon, shortcut }) => {
                   const isActive = payments.some(p => p.method === method);
                   return (
                     <button
@@ -652,6 +692,7 @@ export default function PDVPage() {
                     >
                       <Icon className={`w-5 h-5 ${isActive ? 'text-primary' : 'text-muted-foreground'}`} />
                       <span className={`text-xs font-medium ${isActive ? 'text-primary' : 'text-foreground'}`}>{label}</span>
+                      <kbd className="text-[10px] font-mono text-muted-foreground bg-muted px-1.5 rounded">{shortcut}</kbd>
                     </button>
                   );
                 })}
@@ -691,19 +732,22 @@ export default function PDVPage() {
                       <span className="text-sm font-medium flex-1">Valor recebido (dinheiro)</span>
                       <span className="text-xs text-muted-foreground mr-1">R$</span>
                       <input
+                        ref={cashTenderedRef}
                         type="number"
                         value={cashTendered}
                         onChange={e => setCashTendered(e.target.value)}
+                        onKeyDown={e => { if (e.key === 'Enter' && remaining <= 0.01) { e.preventDefault(); finalizeSale(); } }}
                         placeholder={cashPayment.amount.toFixed(2)}
                         className="w-28 text-right text-sm font-bold bg-card border border-border rounded-lg px-3 py-2 tabular-nums"
                         min={0}
                         step={0.01}
                       />
-                      {cashChange > 0 && (
-                        <span className="text-sm font-bold text-primary tabular-nums ml-1">
-                          Troco: {formatCurrency(cashChange)}
-                        </span>
-                      )}
+                    </div>
+                  )}
+                  {cashPayment && cashChange > 0 && (
+                    <div className="flex items-center justify-between p-4 rounded-xl bg-primary text-primary-foreground" role="status">
+                      <span className="text-lg font-semibold">Troco</span>
+                      <span className="text-3xl font-extrabold tabular-nums">{formatCurrency(cashChange)}</span>
                     </div>
                   )}
 
@@ -736,6 +780,7 @@ export default function PDVPage() {
                       <div className="relative">
                         <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground" />
                         <input
+                          ref={customerSearchRef}
                           type="text"
                           placeholder="Buscar cliente..."
                           className="input-pdv pl-9 !py-2 !text-sm"
@@ -844,7 +889,7 @@ export default function PDVPage() {
                         placeholder="0"
                         className="w-12 text-center text-sm bg-card border border-border rounded-lg py-1"
                         min={0}
-                        max={100}
+                        max={maxDiscountPercent}
                       />
                     </div>
                     <p className="w-20 text-right font-bold text-sm tabular-nums">{formatCurrency(item.subtotal)}</p>
@@ -884,15 +929,20 @@ export default function PDVPage() {
                       type="number"
                       value={saleDiscount || ''}
                       onChange={e => setSaleDiscount(parseFloat(e.target.value) || 0)}
+                      onBlur={() => {
+                        if (totals.discountCapped) {
+                          toast.error(`Desconto máximo permitido: ${maxDiscountPercent}% (${formatCurrency(saleDiscountAmount)})`);
+                        }
+                      }}
                       placeholder="0"
                       className="w-24 text-right text-sm bg-card border border-border rounded-lg px-2 py-1.5 tabular-nums"
                       min={0}
-                      max={saleDiscountType === 'percent' ? 100 : undefined}
+                      max={saleDiscountType === 'percent' ? maxDiscountPercent : undefined}
                       step={0.01}
                     />
                     <span className="text-sm text-muted-foreground">{saleDiscountType === 'percent' ? '%' : 'R$'}</span>
                   </div>
-                  {saleDiscountAmount > 0 && (
+                  {(saleDiscountAmount > 0 || totals.surchargeAmount > 0) && (
                     <div className="flex items-center justify-between text-sm">
                       <span className="text-muted-foreground">Subtotal</span>
                       <span className="tabular-nums text-muted-foreground line-through">{formatCurrency(cartSubtotal)}</span>
@@ -900,8 +950,32 @@ export default function PDVPage() {
                   )}
                   {saleDiscountAmount > 0 && (
                     <div className="flex items-center justify-between text-sm text-success font-medium">
-                      <span>Desconto</span>
+                      <span>Desconto{totals.discountCapped ? ` (limite ${maxDiscountPercent}%)` : ''}</span>
                       <span className="tabular-nums">- {formatCurrency(saleDiscountAmount)}</span>
+                    </div>
+                  )}
+                  <div className="flex items-center gap-2 pt-1">
+                    <PlusCircle className="w-4 h-4 text-muted-foreground" />
+                    <label htmlFor="sale-surcharge" className="text-sm font-medium">Acréscimo</label>
+                    <span className="text-xs text-muted-foreground">(entrega, taxa do cartão)</span>
+                    <div className="ml-auto flex items-center gap-1">
+                      <span className="text-sm text-muted-foreground">R$</span>
+                      <input
+                        id="sale-surcharge"
+                        type="number"
+                        value={saleSurcharge || ''}
+                        onChange={e => setSaleSurcharge(Math.max(0, parseFloat(e.target.value) || 0))}
+                        placeholder="0"
+                        className="w-24 text-right text-sm bg-card border border-border rounded-lg px-2 py-1.5 tabular-nums"
+                        min={0}
+                        step={0.01}
+                      />
+                    </div>
+                  </div>
+                  {totals.surchargeAmount > 0 && (
+                    <div className="flex items-center justify-between text-sm text-warning font-medium">
+                      <span>Acréscimo</span>
+                      <span className="tabular-nums">+ {formatCurrency(totals.surchargeAmount)}</span>
                     </div>
                   )}
                 </div>

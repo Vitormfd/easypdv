@@ -4,13 +4,20 @@ import { Switch } from '@/components/ui/switch';
 import { Link } from 'react-router-dom';
 import { themes, getStoredThemeId, applyTheme } from '@/lib/themes';
 import { isSoundEnabled, setSoundEnabled } from '@/lib/sounds';
-import { getSystemName, setSystemName, isAutoPrintEnabled, setAutoPrintEnabled, isBackupOnCloseEnabled, setBackupOnCloseEnabled } from '@/lib/store';
+import { getSystemName, setSystemName, isAutoPrintEnabled, setAutoPrintEnabled, isBackupOnCloseEnabled, setBackupOnCloseEnabled, getMaxDiscountPercent, setMaxDiscountPercent } from '@/lib/store';
 export default function ConfiguracoesPage() {
   const [activeTheme, setActiveTheme] = useState(getStoredThemeId());
   const [soundOn, setSoundOn] = useState(isSoundEnabled());
   const [autoPrint, setAutoPrint] = useState(isAutoPrintEnabled());
   const [backupOnClose, setBackupOnClose] = useState(isBackupOnCloseEnabled());
   const [storeName, setStoreName] = useState(getSystemName());
+  const [maxDiscount, setMaxDiscount] = useState(() => String(getMaxDiscountPercent()));
+
+  const handleMaxDiscount = (value: string) => {
+    setMaxDiscount(value);
+    const parsed = parseFloat(value);
+    if (Number.isFinite(parsed)) setMaxDiscountPercent(parsed);
+  };
 
   const handleNameChange = (name: string) => {
     setStoreName(name);
@@ -61,6 +68,32 @@ export default function ConfiguracoesPage() {
           onChange={e => handleNameChange(e.target.value)}
           placeholder="Ex: EasyCleanPDV"
         />
+      </div>
+
+      {/* Limite de desconto */}
+      <div className="card-pdv p-5 space-y-3">
+        <div className="flex items-center justify-between gap-4">
+          <div>
+            <label htmlFor="max-discount" className="font-semibold">🏷️ Desconto máximo no caixa</label>
+            <p className="text-sm text-muted-foreground">
+              Vale para o desconto do item e para o da venda. 100% = sem limite.
+            </p>
+          </div>
+          <div className="flex items-center gap-1">
+            <input
+              id="max-discount"
+              type="number"
+              min={0}
+              max={100}
+              step={1}
+              className="input-pdv !w-24 text-right"
+              value={maxDiscount}
+              onChange={e => handleMaxDiscount(e.target.value)}
+              onBlur={() => setMaxDiscount(String(getMaxDiscountPercent()))}
+            />
+            <span className="text-sm text-muted-foreground">%</span>
+          </div>
+        </div>
       </div>
 
       {/* Som */}

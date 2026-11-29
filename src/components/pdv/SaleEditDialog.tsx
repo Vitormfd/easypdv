@@ -1,6 +1,6 @@
 import { useState, useMemo, useEffect } from 'react';
 import { X, Plus, Minus, Trash2, Search, AlertTriangle, History } from 'lucide-react';
-import type { Sale, PaymentEntry, PaymentMethod } from '@/types/pdv';
+import type { Sale, PaymentEntry, PaymentMethod, SaleItem } from '@/types/pdv';
 import { getProducts, saveSaleAdjustment, getAdjustmentsForSale, getLatestSaleItems } from '@/lib/store';
 import { formatCurrency, paymentMethodLabels, formatDateTime } from '@/lib/format';
 import { toast } from 'sonner';
@@ -12,13 +12,7 @@ interface Props {
   onSaved: () => void;
 }
 
-interface EditItem {
-  productId: string;
-  productName: string;
-  quantity: number;
-  unitPrice: number;
-  subtotal: number;
-}
+type EditItem = SaleItem;
 
 export default function SaleEditDialog({ sale, onClose, onSaved }: Props) {
   const currentItems = getLatestSaleItems(sale);
@@ -43,7 +37,11 @@ export default function SaleEditDialog({ sale, onClose, onSaved }: Props) {
     : [];
 
   const originalTotal = sale.total;
-  const newTotal = items.reduce((a, i) => a + i.subtotal, 0);
+  const itemsTotal = +items.reduce((a, i) => a + i.subtotal, 0).toFixed(2);
+  // Desconto e acréscimo da venda continuam valendo depois da edição.
+  const saleDiscount = Math.min(sale.discountAmount ?? 0, itemsTotal);
+  const saleSurcharge = sale.surchargeAmount ?? 0;
+  const newTotal = +Math.max(0, itemsTotal - saleDiscount + saleSurcharge).toFixed(2);
   const difference = +(newTotal - originalTotal).toFixed(2);
 
   const basePayments: PaymentEntry[] = sale.payments?.length
@@ -113,7 +111,7 @@ export default function SaleEditDialog({ sale, onClose, onSaved }: Props) {
     }
     setItems(prev => prev.map(i =>
       i.productId === productId
-        ? { ...i, quantity: qty, subtotal: +(qty * i.unitPrice).toFixed(2) }
+        ? { ...i, quantity: qty, subtotal: +(qty * i.unitPrice * (1 - (i.discount ?? 0) / 100)).toFixed(2) }
         : i
     ));
   };
@@ -131,6 +129,7 @@ export default function SaleEditDialog({ sale, onClose, onSaved }: Props) {
       quantity: 1,
       unitPrice: product.price,
       subtotal: product.price,
+      unitCost: product.cost ?? 0,
     }]);
     setSearch('');
   };
@@ -384,6 +383,16 @@ export default function SaleEditDialog({ sale, onClose, onSaved }: Props) {
             <span className="text-muted-foreground">Total original</span>
             <span className="tabular-nums">{formatCurrency(originalTotal)}</span>
           </div>
+          {(saleDiscount > 0 || saleSurcharge > 0) && (
+            <div className="flex items-center justify-between text-xs text-muted-foreground">
+              <span>Itens {formatCurrency(itemsTotal)}</span>
+              <span>
+                {saleDiscount > 0 && `desconto da venda -${formatCurrency(saleDiscount)}`}
+                {saleDiscount > 0 && saleSurcharge > 0 && ' • '}
+                {saleSurcharge > 0 && `acréscimo +${formatCurrency(saleSurcharge)}`}
+              </span>
+            </div>
+          )}
           <div className="flex items-center justify-between text-sm">
             <span className="text-muted-foreground">Novo total</span>
             <span className="font-bold tabular-nums">{formatCurrency(newTotal)}</span>
