@@ -11,10 +11,16 @@ import type {
   StockMovementOrigin,
 } from '@/types/pdv';
 import { initializeSync, repairLocalSalesMissingItems } from './supabase/sync';
-import { storage } from './persist';
+import { PERSISTED_KEYS, storage } from './persist';
 import {
   collectOverlayEntries,
   enqueue,
+  enqueueMany,
+  flushOutbox,
+  getOutboxStatus,
+  removePendingEntries,
+  type OutboxEntry,
+  type OutboxOp,
   roundQty,
   sumDebtDeltas,
   getPendingEntries,
@@ -22,6 +28,7 @@ import {
 } from './outbox';
 import { getDebtSnapshot, getLocalOnly, isLocalOnly, removeLocalOnly } from './sync-state';
 import type { ReportHelpers } from './reports';
+import { isLegacyId, planLegacyRecords, remapDeep, type CandidateIds, type LegacyPlan } from './legacy-ids';
 import {
   buildCreditStatement,
   clampDueDay,
@@ -134,6 +141,10 @@ function setLocalStock(productId: string, value: number) {
  * que depende deles.
  */
 function ensureProductOnServer(productId: string) {
+  if (isLegacyId(productId)) {
+    resolveLegacyProductId(productId);
+    return;
+  }
   if (!isLocalOnly('products', productId)) return;
   const product = getProducts().find(p => p.id === productId);
   if (!product) return;
@@ -142,6 +153,10 @@ function ensureProductOnServer(productId: string) {
 }
 
 function ensureCustomerOnServer(customerId: string | undefined) {
+  if (customerId && isLegacyId(customerId)) {
+    resolveLegacyCustomerId(customerId);
+    return;
+  }
   if (!customerId || !isLocalOnly('customers', customerId)) return;
   const customer = get<Customer>('pdv_customers').find(c => c.id === customerId);
   if (!customer) return;
@@ -234,6 +249,7 @@ export function generateProductCode(products: Product[] = getProducts()): string
  * registrada com o motivo).
  */
 export function updateProduct(id: string, updates: Partial<Product>, stockReason = 'Ajuste na edição do produto') {
+  id = resolveLegacyProductId(id);
   const { stock: newStock, ...fields } = updates;
   const current = getProducts().find(p => p.id === id);
 
@@ -299,6 +315,7 @@ export function registerStockMovement(input: {
   quantity: number;
   reason?: string;
 }): StockMovement | null {
+  input = { ...input, productId: resolveLegacyProductId(input.productId) };
   const product = getProducts().find(p => p.id === input.productId);
   if (!product) return null;
   ensureProductOnServer(product.id);
@@ -349,7 +366,8 @@ export function getSales(): Sale[] { return getStoredSales().filter(s => !isSale
 /** Todas as vendas, inclusive canceladas (para históricos). */
 export function getAllSales(): Sale[] { return getStoredSales(); }
 
-function insertSale(sale: Sale) {
+function insertSale(sale: Sale): Sale {
+  sale = resolveLegacySaleRefs(sale);
   ensureCustomerOnServer(sale.customerId);
   if (!sale.isDebtPayment) sale.items?.forEach(item => ensureProductOnServer(item.productId));
 
@@ -366,12 +384,12 @@ function insertSale(sale: Sale) {
   }
   enqueue({ type: 'sale.finalize', sale, applyStock: true }, { stockDeltas, debtDeltas });
   emitDataUpdated('pdv_sales');
+  return sale;
 }
 
 export function saveSale(s: Omit<Sale, 'id' | 'createdAt'> & { createdAt?: string }): Sale {
   const sale: Sale = { ...s, id: genId(), createdAt: s.createdAt || new Date().toISOString(), status: 'completed' };
-  insertSale(sale);
-  return sale;
+  return insertSale(sale);
 }
 
 function isDebtPaymentRecord(sale: Sale): boolean {
@@ -476,6 +494,7 @@ export function saveCustomer(c: Omit<Customer, 'id' | 'createdAt'>): Customer {
   return customer;
 }
 export function updateCustomer(id: string, updates: Partial<Customer>) {
+  id = resolveLegacyCustomerId(id) ?? id;
   const customers = getCustomers().map(c => c.id === id ? { ...c, ...updates } : c);
   set('pdv_customers', customers);
   emitDataUpdated('pdv_customers');
@@ -494,6 +513,7 @@ function getStoredDebtPayments(): DebtPayment[] { return get<DebtPayment>('pdv_d
 export function getDebtPayments(): DebtPayment[] { return getStoredDebtPayments().filter(p => !p.cancelledAt); }
 
 export function saveDebtPayment(dp: Omit<DebtPayment, 'id' | 'createdAt'>): DebtPayment {
+  dp = { ...dp, customerId: resolveLegacyCustomerId(dp.customerId) ?? dp.customerId };
   ensureCustomerOnServer(dp.customerId);
   const mirrorSaleId = genId();
   const payment: DebtPayment = { ...dp, id: genId(), createdAt: new Date().toISOString(), saleId: mirrorSaleId };
@@ -561,7 +581,10 @@ export function getAdjustmentsForSale(saleId: string): SaleAdjustment[] {
 }
 export function saveSaleAdjustment(adj: Omit<SaleAdjustment, 'id' | 'createdAt'>): SaleAdjustment {
   const sale = getStoredSales().find(s => s.id === adj.saleId);
-  if (sale && !isLocalOnly('sales', sale.id)) adj.items.forEach(item => ensureProductOnServer(item.productId));
+  if (sale && !isLocalOnly('sales', sale.id)) {
+    adj = { ...adj, items: adj.items.map(item => ({ ...item, productId: resolveLegacyProductId(item.productId) })) };
+    adj.items.forEach(item => ensureProductOnServer(item.productId));
+  }
   const lastItems = sale ? getLatestSaleItems(sale) : [];
   const previousFiado = sale ? getEffectiveFiadoAmount(sale) : 0;
 
@@ -715,53 +738,330 @@ export function getLocalOnlySummary(): LocalOnlySummary {
   };
 }
 
-/**
- * Envia ao servidor todos os registros que só existem aqui, na ordem certa
- * (cadastros antes das vendas). O estoque já foi descontado pela versão
- * anterior, então vendas e edições antigas não mexem no estoque do servidor.
- */
-export function sendLocalOnlyRecords() {
-  const summary = getLocalOnlySummary();
-  const ids = getLocalOnly();
-  // Primeiro tira da lista "só local" (que já somava esses registros na
-  // dívida); a partir daqui o efeito na dívida vem pela fila.
-  removeLocalOnly('products', ids.products);
-  removeLocalOnly('customers', ids.customers);
-  removeLocalOnly('sales', ids.sales);
-  removeLocalOnly('adjustments', ids.adjustments);
-  removeLocalOnly('debtPayments', ids.debtPayments);
+// ---- Registros com código antigo ----
 
-  for (const product of summary.products) {
-    enqueue({ type: 'product.create', product, initialStock: product.stock });
+const EMPTY_CANDIDATES = (): CandidateIds => ({ products: [], customers: [], sales: [], debtPayments: [], adjustments: [] });
+const CANDIDATE_KINDS = ['products', 'customers', 'sales', 'debtPayments', 'adjustments'] as const;
+
+/** Cadastro com código antigo que ficou parado na fila (o servidor recusa o código). */
+function isQueuedLegacyCreate(entry: OutboxEntry): boolean {
+  return (entry.op.type === 'product.create' && isLegacyId(entry.op.product.id))
+    || (entry.op.type === 'customer.create' && isLegacyId(entry.op.customer.id));
+}
+
+/** Registros que só existem aqui, mais os cadastros de código antigo parados na fila. */
+function getUploadCandidates(): CandidateIds {
+  const local = getLocalOnly();
+  const candidates: CandidateIds = { ...EMPTY_CANDIDATES(), ...local };
+  for (const entry of getPendingEntries()) {
+    if (!isQueuedLegacyCreate(entry)) continue;
+    if (entry.op.type === 'product.create' && !candidates.products.includes(entry.op.product.id)) {
+      candidates.products = [...candidates.products, entry.op.product.id];
+    }
+    if (entry.op.type === 'customer.create' && !candidates.customers.includes(entry.op.customer.id)) {
+      candidates.customers = [...candidates.customers, entry.op.customer.id];
+    }
   }
-  for (const customer of summary.customers) {
-    enqueue({ type: 'customer.create', customer });
+  return candidates;
+}
+
+function codeGenerator(used: Set<string>): string {
+  for (let attempt = 0; attempt < 200; attempt++) {
+    const code = String(Math.floor(100000 + Math.random() * 900000));
+    if (!used.has(code)) return code;
   }
-  for (const sale of summary.sales) {
+  return Date.now().toString();
+}
+
+function buildLegacyPlan(candidates: CandidateIds, only?: { kind: 'products' | 'customers'; id: string }): LegacyPlan {
+  const pick = <T extends { id: string }>(list: T[], kind: keyof CandidateIds) => {
+    if (!only) return list;
+    if (only.kind !== kind) return [];
+    const others = new Set(candidates[kind]);
+    return list.filter(item => item.id === only.id || !others.has(item.id));
+  };
+  return planLegacyRecords({
+    products: pick(get<Product>('pdv_products'), 'products'),
+    customers: pick(get<Customer>('pdv_customers'), 'customers'),
+    sales: pick(getStoredSales(), 'sales'),
+    debtPayments: pick(getStoredDebtPayments(), 'debtPayments'),
+    adjustments: pick(getSaleAdjustments(), 'adjustments'),
+    candidates: only ? { ...EMPTY_CANDIDATES(), [only.kind]: [only.id] } : candidates,
+  }, codeGenerator);
+}
+
+/**
+ * Aplica o plano neste computador: tira as cópias de registros que já estão
+ * no servidor e troca os códigos antigos em todos os dados guardados (vendas,
+ * itens, fila de envio, estoque...).
+ */
+function applyLegacyPlan(plan: LegacyPlan) {
+  for (const kind of CANDIDATE_KINDS) removeLocalOnly(kind, plan.drop[kind]);
+
+  const without = <T extends { id: string }>(list: T[], ids: string[]) => {
+    const remove = new Set(ids);
+    return list.filter(item => !remove.has(item.id));
+  };
+  if (plan.drop.products.length) {
+    set('pdv_products', without(get<Product>('pdv_products'), plan.drop.products));
+    plan.drop.products.forEach(removeProductActiveState);
+  }
+  if (plan.drop.customers.length) set('pdv_customers', without(get<Customer>('pdv_customers'), plan.drop.customers));
+  if (plan.drop.sales.length) set('pdv_sales', without(getStoredSales(), plan.drop.sales));
+  if (plan.drop.adjustments.length) set('pdv_sale_adjustments', without(getSaleAdjustments(), plan.drop.adjustments));
+  if (plan.drop.debtPayments.length) set('pdv_debt_payments', without(getStoredDebtPayments(), plan.drop.debtPayments));
+  if (plan.newProductCodes.size) {
+    set('pdv_products', get<Product>('pdv_products').map(p => plan.newProductCodes.has(p.id) ? { ...p, code: plan.newProductCodes.get(p.id)! } : p));
+  }
+
+  if (plan.idMap.size) {
+    for (const key of PERSISTED_KEYS) {
+      const raw = storage.getItem(key);
+      if (!raw) continue;
+      try {
+        const { value, changed } = remapDeep(JSON.parse(raw), plan.idMap);
+        if (changed) storage.setItem(key, JSON.stringify(value));
+      } catch {
+        // Valor que não é JSON: não tem códigos de registro.
+      }
+    }
+  }
+  creditCache = null;
+  ['pdv_products', 'pdv_customers', 'pdv_sales', 'pdv_sale_adjustments', 'pdv_debt_payments', 'pdv_stock_entries'].forEach(emitDataUpdated);
+}
+
+/**
+ * Produto ou cliente com código antigo usado agora (numa venda, edição...):
+ * passa a usar o código do servidor (se já existe lá) ou um código novo, que
+ * é enviado. Devolve o código que vale.
+ */
+function adoptLegacyRecord(kind: 'products' | 'customers', id: string): string {
+  const exists = kind === 'products'
+    ? get<Product>('pdv_products').some(p => p.id === id)
+    : get<Customer>('pdv_customers').some(c => c.id === id);
+  if (!exists) return id;
+
+  const plan = buildLegacyPlan(getUploadCandidates(), { kind, id });
+  removePendingEntries(entry => isQueuedLegacyCreate(entry)
+    && (entry.op.type === 'product.create' ? entry.op.product.id : entry.op.type === 'customer.create' ? entry.op.customer.id : '') === id);
+  applyLegacyPlan(plan);
+
+  const finalId = plan.idMap.get(id) ?? id;
+  if (plan.send[kind].includes(finalId)) {
+    if (kind === 'products') {
+      const product = getProducts().find(p => p.id === finalId);
+      if (product) enqueue({ type: 'product.create', product, initialStock: product.stock });
+    } else {
+      const customer = get<Customer>('pdv_customers').find(c => c.id === finalId);
+      if (customer) enqueue({ type: 'customer.create', customer });
+    }
+    removeLocalOnly(kind, [finalId]);
+  }
+  return finalId;
+}
+
+function resolveLegacyProductId(productId: string): string {
+  return isLegacyId(productId) ? adoptLegacyRecord('products', productId) : productId;
+}
+
+function resolveLegacyCustomerId(customerId: string | undefined): string | undefined {
+  return customerId && isLegacyId(customerId) ? adoptLegacyRecord('customers', customerId) : customerId;
+}
+
+function resolveLegacySaleRefs(sale: Sale): Sale {
+  const needsCustomer = isLegacyId(sale.customerId);
+  const needsItems = !sale.isDebtPayment && (sale.items ?? []).some(item => isLegacyId(item.productId));
+  if (!needsCustomer && !needsItems) return sale;
+  return {
+    ...sale,
+    customerId: resolveLegacyCustomerId(sale.customerId),
+    items: needsItems ? sale.items.map(item => ({ ...item, productId: resolveLegacyProductId(item.productId) })) : sale.items,
+  };
+}
+
+export interface LocalOnlyUploadPreview {
+  /** Vão para o servidor (com código novo quando o antigo não serve). */
+  send: { products: number; customers: number; sales: number; salesTotal: number; debtPayments: number; adjustments: number };
+  /** Cópias de registros que já estão no servidor: são unificadas, sem envio. */
+  duplicates: { products: number; customers: number; sales: number; debtPayments: number; adjustments: number };
+  /** Registros que recebem um código novo. */
+  renamed: number;
+  total: number;
+}
+
+/** O que o envio vai fazer, sem mudar nada. */
+export function getLocalOnlyUploadPreview(): LocalOnlyUploadPreview {
+  const plan = buildLegacyPlan(getUploadCandidates());
+  const salesById = new Map(getStoredSales().map(s => [s.id, s]));
+  const reverse = new Map([...plan.idMap].map(([from, to]) => [to, from]));
+  const salesTotal = plan.send.sales.reduce((acc, id) => {
+    const sale = salesById.get(id) ?? salesById.get(reverse.get(id) ?? '');
+    return acc + (sale && !sale.isDebtPayment ? getEffectiveSaleTotal(sale) : 0);
+  }, 0);
+  const renamed = [...plan.idMap.values()].filter(id => CANDIDATE_KINDS.some(kind => plan.send[kind].includes(id))).length;
+  const send = {
+    products: plan.send.products.length,
+    customers: plan.send.customers.length,
+    sales: plan.send.sales.length,
+    salesTotal: round2(salesTotal),
+    debtPayments: plan.send.debtPayments.length,
+    adjustments: plan.send.adjustments.length,
+  };
+  const duplicates = {
+    products: plan.drop.products.length,
+    customers: plan.drop.customers.length,
+    sales: plan.drop.sales.length,
+    debtPayments: plan.drop.debtPayments.length,
+    adjustments: plan.drop.adjustments.length,
+  };
+  return {
+    send,
+    duplicates,
+    renamed,
+    total: send.products + send.customers + send.sales + send.debtPayments + send.adjustments
+      + duplicates.products + duplicates.customers + duplicates.sales + duplicates.debtPayments + duplicates.adjustments,
+  };
+}
+
+interface PreparedOp {
+  kind: keyof CandidateIds;
+  id: string;
+  op: OutboxOp;
+  effects?: OutboxEffects;
+}
+
+/**
+ * Unifica as cópias, troca os códigos antigos e monta as operações de envio,
+ * na ordem certa (cadastros antes das vendas). O estoque já foi descontado
+ * pela versão anterior, então vendas e edições antigas não mexem no estoque
+ * do servidor.
+ */
+function prepareLocalOnlyOps(): PreparedOp[] {
+  const plan = buildLegacyPlan(getUploadCandidates());
+  removePendingEntries(isQueuedLegacyCreate);
+  applyLegacyPlan(plan);
+
+  const pick = <T extends { id: string }>(list: T[], ids: string[]) => {
+    const wanted = new Set(ids);
+    return list.filter(item => wanted.has(item.id));
+  };
+  const ops: PreparedOp[] = [];
+  for (const product of pick(getProducts(), plan.send.products)) {
+    ops.push({ kind: 'products', id: product.id, op: { type: 'product.create', product, initialStock: product.stock } });
+  }
+  for (const customer of pick(get<Customer>('pdv_customers'), plan.send.customers)) {
+    ops.push({ kind: 'customers', id: customer.id, op: { type: 'customer.create', customer } });
+  }
+  const sales = pick(getStoredSales(), plan.send.sales).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  for (const sale of sales) {
     const cancelled = isSaleCancelled(sale);
     const debtDeltas: Record<string, number> = {};
     if (sale.customerId && !sale.isDebtPayment && !cancelled) {
       debtDeltas[sale.customerId] = getEffectiveFiadoAmount(sale);
     }
-    enqueue({ type: 'sale.finalize', sale: { ...sale, status: 'completed' }, applyStock: false }, { debtDeltas });
+    ops.push({ kind: 'sales', id: sale.id, op: { type: 'sale.finalize', sale: { ...sale, status: 'completed' }, applyStock: false }, effects: { debtDeltas } });
     if (cancelled) {
-      enqueue({
-        type: 'sale.cancel',
-        saleId: sale.id,
-        reason: sale.cancelReason || 'Cancelada antes do envio',
-        cancelledAt: sale.cancelledAt || new Date().toISOString(),
+      ops.push({
+        kind: 'sales',
+        id: sale.id,
+        op: {
+          type: 'sale.cancel',
+          saleId: sale.id,
+          reason: sale.cancelReason || 'Cancelada antes do envio',
+          cancelledAt: sale.cancelledAt || new Date().toISOString(),
+        },
       });
     }
   }
-  for (const adjustment of summary.adjustments) {
-    enqueue({ type: 'sale.adjust', adjustment, applyStock: false });
+  const adjustments = pick(getSaleAdjustments(), plan.send.adjustments).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  for (const adjustment of adjustments) {
+    ops.push({ kind: 'adjustments', id: adjustment.id, op: { type: 'sale.adjust', adjustment, applyStock: false } });
   }
-  for (const payment of summary.debtPayments) {
-    enqueue(
-      { type: 'debt_payment.create', payment },
-      payment.cancelledAt ? {} : { debtDeltas: { [payment.customerId]: -payment.amount } },
-    );
+  for (const payment of pick(getStoredDebtPayments(), plan.send.debtPayments)) {
+    ops.push({
+      kind: 'debtPayments',
+      id: payment.id,
+      op: { type: 'debt_payment.create', payment },
+      effects: payment.cancelledAt ? {} : { debtDeltas: { [payment.customerId]: -payment.amount } },
+    });
   }
+  return ops;
+}
+
+function queuePrepared(ops: PreparedOp[]): OutboxEntry[] {
+  // Primeiro tira da lista "só local" (que já somava esses registros na
+  // dívida); a partir daqui o efeito na dívida vem pela fila.
+  const byKind = EMPTY_CANDIDATES();
+  for (const item of ops) byKind[item.kind].push(item.id);
+  for (const kind of CANDIDATE_KINDS) removeLocalOnly(kind, byKind[kind]);
+  return enqueueMany(ops.map(({ op, effects }) => ({ op, effects })));
+}
+
+/** Põe na fila, de uma vez, todos os registros que só existem aqui. */
+export function sendLocalOnlyRecords() {
+  queuePrepared(prepareLocalOnlyOps());
+}
+
+export interface LocalOnlyUploadResult {
+  ok: boolean;
+  sent: number;
+  total: number;
+  error?: string;
+}
+
+const UPLOAD_BATCH_SIZE = 100;
+
+/**
+ * Espera os itens chegarem ao servidor. Para quando todos foram, quando algum
+ * falhou, quando a conexão caiu ou depois de 1 minuto sem nenhum avanço.
+ */
+async function waitForEntries(ids: Set<string>): Promise<OutboxEntry[]> {
+  let left = getPendingEntries().filter(e => ids.has(e.id));
+  let idleRounds = 0;
+  while (left.length > 0) {
+    await flushOutbox({ force: true });
+    const now = getPendingEntries().filter(e => ids.has(e.id));
+    if (now.length === 0 || now.some(e => e.lastError)) return now;
+    const state = getOutboxStatus().state;
+    if (state === 'offline' || state === 'logged_out' || state === 'migration') return now;
+    idleRounds = now.length < left.length ? 0 : idleRounds + 1;
+    if (idleRounds > 120) return now;
+    left = now;
+    await new Promise(resolve => setTimeout(resolve, 500));
+  }
+  return left;
+}
+
+/**
+ * Envia os registros que só existem aqui em lotes, esperando cada lote chegar
+ * ao servidor antes do próximo (a fila não fica enorme e o caixa continua
+ * rápido). Se algo falhar, para: o que não foi enviado continua guardado e
+ * pode ser enviado depois.
+ */
+export async function uploadLocalOnlyRecords(onProgress?: (sent: number, total: number) => void): Promise<LocalOnlyUploadResult> {
+  const ops = prepareLocalOnlyOps();
+  const total = ops.length;
+  let sent = 0;
+  onProgress?.(0, total);
+  let next = 0;
+  while (next < ops.length) {
+    let end = Math.min(next + UPLOAD_BATCH_SIZE, ops.length);
+    // Uma venda e seu cancelamento ficam no mesmo lote.
+    while (end < ops.length && ops[end].op.type === 'sale.cancel') end++;
+    const entries = queuePrepared(ops.slice(next, end));
+    next = end;
+    const left = await waitForEntries(new Set(entries.map(e => e.id)));
+    sent += entries.length - left.length;
+    onProgress?.(sent, total);
+    if (left.length > 0) {
+      const state = getOutboxStatus().state;
+      const failed = left.find(e => e.lastError);
+      const error = failed?.lastError
+        ?? (state === 'offline' ? 'Sem conexão com o servidor' : state === 'logged_out' ? 'Sessão expirada: entre de novo' : 'Envio parado: há itens esperando na fila');
+      return { ok: false, sent, total, error };
+    }
+  }
+  return { ok: true, sent, total };
 }
 
 /** Remove deste computador os registros que só existem aqui. */

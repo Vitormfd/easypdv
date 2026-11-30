@@ -198,6 +198,34 @@ function cleanEffects(effects: OutboxEffects): OutboxEffects {
   return result
 }
 
+/** Põe várias operações na fila de uma vez (uma gravação só, para listas grandes). */
+export function enqueueMany(items: Array<{ op: OutboxOp; effects?: OutboxEffects }>): OutboxEntry[] {
+  if (items.length === 0) return []
+  const createdAt = new Date().toISOString()
+  const entries = items.map(({ op, effects }) => ({
+    id: genId(),
+    op,
+    createdAt,
+    attempts: 0,
+    ...cleanEffects(effects ?? {}),
+  }))
+  writeList(OUTBOX_KEY, [...readList(OUTBOX_KEY), ...entries])
+  if (status.state === 'idle') status = { ...status, state: 'pending' }
+  emit()
+  scheduleFlush()
+  return entries
+}
+
+/** Tira da fila (sem enviar) os itens que a função escolher. Devolve os retirados. */
+export function removePendingEntries(predicate: (entry: OutboxEntry) => boolean): OutboxEntry[] {
+  const all = readList(OUTBOX_KEY)
+  const removed = all.filter(predicate)
+  if (removed.length === 0) return []
+  writeList(OUTBOX_KEY, all.filter((entry) => !predicate(entry)))
+  emit()
+  return removed
+}
+
 /** Remove um item da fila sem enviar (ação manual do usuário). */
 export function discardEntry(entryId: string) {
   writeList(OUTBOX_KEY, readList(OUTBOX_KEY).filter((e) => e.id !== entryId))

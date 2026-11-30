@@ -13,7 +13,14 @@ import {
 import { getSyncState } from '@/lib/sync-state';
 import { isSyncRunning, syncWithSupabase } from '@/lib/supabase/sync';
 import { isServerUnreachable } from '@/lib/supabase/client';
-import { discardLocalOnlyRecords, getLocalOnlySummary, sendLocalOnlyRecords, type LocalOnlySummary } from '@/lib/store';
+import {
+  discardLocalOnlyRecords,
+  getLocalOnlySummary,
+  getLocalOnlyUploadPreview,
+  uploadLocalOnlyRecords,
+  type LocalOnlySummary,
+  type LocalOnlyUploadPreview,
+} from '@/lib/store';
 import { formatCurrency } from '@/lib/format';
 import { toast } from 'sonner';
 
@@ -74,6 +81,8 @@ export default function SyncStatus() {
   const [syncing, setSyncing] = useState(isSyncRunning);
   const [unreachable, setUnreachable] = useState(isServerUnreachable);
   const [open, setOpen] = useState(false);
+  const [preview, setPreview] = useState<LocalOnlyUploadPreview | null>(null);
+  const [upload, setUpload] = useState<{ sent: number; total: number } | null>(null);
 
   const refresh = useCallback(() => {
     setStatus(getOutboxStatus());
@@ -104,6 +113,12 @@ export default function SyncStatus() {
       window.removeEventListener('pdv:sync-activity', onActivity);
     };
   }, [refresh]);
+
+  // Resumo do envio dos registros antigos: calculado ao abrir o painel.
+  useEffect(() => {
+    if (!open || localOnly.total === 0 || upload) return;
+    setPreview(getLocalOnlyUploadPreview());
+  }, [open, localOnly.total, upload]);
 
   const pending = entries.length;
   const failing = entries.filter(e => e.lastError);
@@ -162,15 +177,41 @@ export default function SyncStatus() {
     refresh();
   };
 
-  const handleSendLocalOnly = () => {
-    sendLocalOnlyRecords();
-    toast.success('Registros adicionados à fila de envio');
-    refresh();
+  const handleSendLocalOnly = async () => {
+    if (upload) return;
+    const summary = preview ?? getLocalOnlyUploadPreview();
+    const ok = window.confirm(
+      `Enviar ${summary.total - (summary.duplicates.products + summary.duplicates.customers + summary.duplicates.sales + summary.duplicates.debtPayments + summary.duplicates.adjustments)} registro(s) para o servidor?`
+      + (summary.duplicates.sales + summary.duplicates.products + summary.duplicates.customers + summary.duplicates.debtPayments + summary.duplicates.adjustments > 0
+        ? ' As cópias de registros que já estão no servidor serão unificadas, sem envio.'
+        : '')
+      + ' O envio é feito aos poucos e o caixa continua funcionando.'
+    );
+    if (!ok) return;
+    setUpload({ sent: 0, total: 0 });
+    try {
+      const result = await uploadLocalOnlyRecords((sent, total) => setUpload({ sent, total }));
+      if (result.ok) {
+        toast.success(`${result.sent} registro(s) enviados ao servidor`);
+      } else {
+        toast.error(`Envio parado em ${result.sent} de ${result.total}: ${result.error}. O restante continua guardado; tente de novo depois.`);
+      }
+    } catch (error) {
+      toast.error(`Não foi possível enviar: ${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      setUpload(null);
+      setPreview(null);
+      refresh();
+      void syncWithSupabase({ force: true });
+    }
   };
 
   const handleDiscardLocalOnly = () => {
+    const salesTotal = localOnly.sales.reduce((a, s) => a + s.total, 0);
     const ok = window.confirm(
-      'Remover estes registros deste computador? Eles não existem no servidor e não poderão ser recuperados.'
+      `Remover estes registros deste computador? São ${localOnly.sales.length} venda(s) (${formatCurrency(salesTotal)}), `
+      + `${localOnly.products.length} produto(s) e ${localOnly.customers.length} cliente(s) que não estão no servidor. `
+      + 'Eles serão apagados e não poderão ser recuperados.'
     );
     if (!ok) return;
     discardLocalOnlyRecords();
@@ -256,17 +297,52 @@ export default function SyncStatus() {
               {localOnly.products.length > 0 && <li>{localOnly.products.length} produto(s)</li>}
               {localOnly.customers.length > 0 && <li>{localOnly.customers.length} cliente(s)</li>}
             </ul>
-            <div className="flex gap-2 pt-1">
-              <button onClick={handleSendLocalOnly} className="btn-pdv-primary !py-1.5 !text-xs flex-1">
-                Enviar para o servidor
-              </button>
-              <button
-                onClick={handleDiscardLocalOnly}
-                className="px-3 py-1.5 rounded-xl border border-border text-xs hover:bg-muted"
-              >
-                Remover daqui
-              </button>
-            </div>
+            {preview && !upload && (
+              <div className="text-xs rounded-lg bg-card border border-border p-2 space-y-1">
+                <p className="font-semibold">Ao enviar:</p>
+                <p>
+                  Vão para o servidor: {preview.send.sales} venda(s) ({formatCurrency(preview.send.salesTotal)}),{' '}
+                  {preview.send.products} produto(s), {preview.send.customers} cliente(s)
+                  {preview.send.debtPayments > 0 && `, ${preview.send.debtPayments} recebimento(s)`}
+                  {preview.send.adjustments > 0 && `, ${preview.send.adjustments} edição(ões)`}.
+                </p>
+                {(preview.duplicates.sales + preview.duplicates.products + preview.duplicates.customers
+                  + preview.duplicates.debtPayments + preview.duplicates.adjustments) > 0 && (
+                  <p className="text-muted-foreground">
+                    Já estão no servidor e serão unificados, sem enviar de novo: {preview.duplicates.sales} venda(s),{' '}
+                    {preview.duplicates.products} produto(s), {preview.duplicates.customers} cliente(s)
+                    {preview.duplicates.debtPayments > 0 && `, ${preview.duplicates.debtPayments} recebimento(s)`}.
+                  </p>
+                )}
+                {preview.renamed > 0 && (
+                  <p className="text-muted-foreground">{preview.renamed} registro(s) da versão antiga recebem um código novo, aceito pelo servidor.</p>
+                )}
+              </div>
+            )}
+            {upload ? (
+              <div className="space-y-1.5 pt-1">
+                <p className="text-xs font-medium flex items-center gap-1.5">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  {upload.total > 0 ? `Enviando ${upload.sent} de ${upload.total}…` : 'Preparando o envio…'}
+                </p>
+                <div className="h-1.5 rounded-full bg-muted overflow-hidden">
+                  <div className="h-full bg-primary transition-all" style={{ width: `${upload.total ? Math.round((upload.sent / upload.total) * 100) : 0}%` }} />
+                </div>
+                <p className="text-[11px] text-muted-foreground">Pode continuar vendendo. Não feche o navegador até terminar.</p>
+              </div>
+            ) : (
+              <div className="flex gap-2 pt-1">
+                <button onClick={handleSendLocalOnly} className="btn-pdv-primary !py-1.5 !text-xs flex-1">
+                  Enviar para o servidor
+                </button>
+                <button
+                  onClick={handleDiscardLocalOnly}
+                  className="px-3 py-1.5 rounded-xl border border-border text-xs hover:bg-muted"
+                >
+                  Remover daqui
+                </button>
+              </div>
+            )}
           </div>
         )}
 
