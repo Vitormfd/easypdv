@@ -8,12 +8,13 @@ import { CreditRulesCard } from '@/components/config/CreditRulesCard';
 import ReleaseNotesDialog from '@/components/ReleaseNotesDialog';
 import { LATEST_RELEASE, markReleaseSeen } from '@/lib/release-notes';
 import { useAuth } from '@/hooks/useAuth';
-import { getSystemName, setSystemName, isAutoPrintEnabled, setAutoPrintEnabled, isBackupOnCloseEnabled, setBackupOnCloseEnabled, getMaxDiscountPercent, setMaxDiscountPercent } from '@/lib/store';
+import { getSystemName, setSystemName, isAutoPrintEnabled, setAutoPrintEnabled, isBackupOnCloseEnabled, setBackupOnCloseEnabled, isDashboardTabVisible, setDashboardTabVisible, getMaxDiscountPercent, setMaxDiscountPercent } from '@/lib/store';
 export default function ConfiguracoesPage() {
   const [activeTheme, setActiveTheme] = useState(getStoredThemeId());
   const [soundOn, setSoundOn] = useState(isSoundEnabled());
   const [autoPrint, setAutoPrint] = useState(isAutoPrintEnabled());
   const [backupOnClose, setBackupOnClose] = useState(isBackupOnCloseEnabled());
+  const [showDashboard, setShowDashboard] = useState(isDashboardTabVisible());
   const [storeName, setStoreName] = useState(getSystemName());
   const [maxDiscount, setMaxDiscount] = useState(() => String(getMaxDiscountPercent()));
   const [showRelease, setShowRelease] = useState(false);
@@ -48,6 +49,11 @@ export default function ConfiguracoesPage() {
   const toggleBackupOnClose = (checked: boolean) => {
     setBackupOnClose(checked);
     setBackupOnCloseEnabled(checked);
+  };
+
+  const toggleDashboard = (checked: boolean) => {
+    setShowDashboard(checked);
+    setDashboardTabVisible(checked);
   };
 
   return (
@@ -157,6 +163,17 @@ export default function ConfiguracoesPage() {
         </div>
         <ArrowLeft className="w-4 h-4 rotate-180 text-muted-foreground" />
       </Link>
+
+      {/* Aba Painel */}
+      <div className="card-pdv p-5">
+        <div className="flex items-center justify-between">
+          <div>
+            <p className="font-semibold">📋 Mostrar aba Painel</p>
+            <p className="text-sm text-muted-foreground">Exibe o Painel do dia no menu do sistema</p>
+          </div>
+          <Switch checked={showDashboard} onCheckedChange={toggleDashboard} />
+        </div>
+      </div>
 
       {/* Backup ao fechar caixa */}
       <div className="card-pdv p-5">

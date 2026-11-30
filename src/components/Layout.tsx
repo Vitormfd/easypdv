@@ -1,7 +1,7 @@
 import { ReactNode, useEffect, useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { ShoppingCart, Package, Users, BarChart3, Menu, X, Trophy, ShoppingBasket, Settings2, Archive, FileText, CalendarClock, LogOut, LayoutDashboard } from 'lucide-react';
-import { getSystemName } from '@/lib/store';
+import { getSystemName, isDashboardTabVisible } from '@/lib/store';
 import { useAuth } from '@/hooks/useAuth';
 import SyncStatus from '@/components/SyncStatus';
 import ReleaseNotesDialog from '@/components/ReleaseNotesDialog';
@@ -29,6 +29,15 @@ export default function Layout({ children }: { children: ReactNode }) {
   const { user, signOut } = useAuth();
   const [menuOpen, setMenuOpen] = useState(false);
   const [showRelease, setShowRelease] = useState(false);
+  const [showDashboard, setShowDashboard] = useState(isDashboardTabVisible);
+
+  useEffect(() => {
+    const update = () => setShowDashboard(isDashboardTabVisible());
+    window.addEventListener('pdv:menu-changed', update);
+    return () => window.removeEventListener('pdv:menu-changed', update);
+  }, []);
+
+  const visibleNavItems = showDashboard ? navItems : navItems.filter(item => item.to !== '/painel');
 
   useEffect(() => {
     if (user?.id && !releaseDismissedThisSession && hasUnseenRelease(user.id)) setShowRelease(true);
@@ -60,7 +69,7 @@ export default function Layout({ children }: { children: ReactNode }) {
         {/* Desktop nav */}
         <nav className="hidden md:flex items-center gap-1">
           <SyncStatus />
-          {navItems.map(item => {
+          {visibleNavItems.map(item => {
             const active = location.pathname === item.to;
             return (
               <Link
@@ -104,7 +113,7 @@ export default function Layout({ children }: { children: ReactNode }) {
       {menuOpen && (
         <div className="md:hidden bg-card border-b border-border animate-fade-in">
           <nav className="flex flex-col p-2 gap-1">
-            {navItems.map(item => {
+            {visibleNavItems.map(item => {
               const active = location.pathname === item.to;
               return (
                 <Link

@@ -1572,6 +1572,16 @@ export function setBackupOnCloseEnabled(enabled: boolean) {
   storage.setItem('pdv_backup_on_close', enabled ? 'true' : 'false');
 }
 
+/** Mostrar a aba Painel no menu (padrão: sim). */
+export function isDashboardTabVisible(): boolean {
+  return storage.getItem('pdv_show_dashboard_tab') !== 'false';
+}
+
+export function setDashboardTabVisible(visible: boolean) {
+  storage.setItem('pdv_show_dashboard_tab', visible ? 'true' : 'false');
+  if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent('pdv:menu-changed'));
+}
+
 export function getOpenRegisterTotals() {
   const register = getOpenCashRegister();
   if (!register) return null;
