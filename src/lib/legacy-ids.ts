@@ -81,6 +81,13 @@ export function remapDeep<T>(value: T, idMap: ReadonlyMap<string, string>): { va
 
 const norm = (s: string | null | undefined) => String(s ?? '').trim().toLowerCase();
 const digits = (s: string | null | undefined) => String(s ?? '').replace(/\D/g, '');
+
+/** Nome sem acento, maiúscula e espaços repetidos, para comparar. */
+export function normalizeName(s: string | null | undefined): string {
+  return String(s ?? '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/\s+/g, ' ').trim();
+}
+
+const sameName = (a: string | null | undefined, b: string | null | undefined) => normalizeName(a) === normalizeName(b);
 const time = (iso: string) => {
   const t = new Date(iso).getTime();
   return Number.isFinite(t) ? t : NaN;
@@ -143,29 +150,34 @@ export function planLegacyRecords(input: PlanInput, generateCode: (used: Set<str
     }
   };
 
-  // Produtos: o código do produto é único por loja no servidor.
+  // Produtos: o código do produto é único por loja no servidor. Só é cópia
+  // quando o código e o nome batem; código igual com nome diferente é outro
+  // produto, que recebe um código novo.
   const usedCodes = new Set(input.products.map((p) => norm(p.code)).filter(Boolean));
-  const productByCode = new Map<string, string>();
+  const productByCode = new Map<string, { id: string; name: string }>();
   for (const p of input.products) {
-    if (!cand.products.has(p.id) && norm(p.code)) productByCode.set(norm(p.code), p.id);
+    if (!cand.products.has(p.id) && norm(p.code)) productByCode.set(norm(p.code), { id: p.id, name: p.name });
   }
+  const freshCode = (productId: string) => {
+    const fresh = generateCode(usedCodes);
+    usedCodes.add(norm(fresh));
+    newProductCodes.set(productId, fresh);
+    return norm(fresh);
+  };
   for (const p of input.products) {
     if (!cand.products.has(p.id)) continue;
-    let code = norm(p.code);
-    if (!code) {
-      const fresh = generateCode(usedCodes);
-      usedCodes.add(norm(fresh));
-      newProductCodes.set(p.id, fresh);
-      code = norm(fresh);
-    }
+    let code = norm(p.code) || freshCode(p.id);
     const twin = productByCode.get(code);
-    if (twin && twin !== p.id) {
-      idMap.set(p.id, twin);
-      drop.products.push(p.id);
-      continue;
+    if (twin && twin.id !== p.id) {
+      if (sameName(twin.name, p.name)) {
+        idMap.set(p.id, twin.id);
+        drop.products.push(p.id);
+        continue;
+      }
+      code = freshCode(p.id);
     }
     keepOrRename(p.id, send.products);
-    productByCode.set(code, mapped(p.id)!);
+    productByCode.set(code, { id: mapped(p.id)!, name: p.name });
   }
 
   // Clientes: CPF é único por loja. Nome igual só unifica registros antigos,

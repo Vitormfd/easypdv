@@ -2,7 +2,8 @@ import { useState, useEffect, useMemo } from 'react';
 import { Plus, Search, AlertTriangle, Edit2, Trash2, PackagePlus, X, Upload, Download, ToggleLeft, ToggleRight, History } from 'lucide-react';
 import type { Product, ProductUnit } from '@/types/pdv';
 import ImportProducts from '@/components/ImportProducts';
-import { getProducts, saveProduct, updateProduct, deleteProduct, findProductConflict } from '@/lib/store';
+import { getProducts, saveProduct, updateProduct, deleteProduct, findProductConflict, findMergedProducts } from '@/lib/store';
+import RecoverMergedProductsDialog from '@/components/estoque/RecoverMergedProductsDialog';
 import StockMovementDialog from '@/components/StockMovementDialog';
 import StockHistoryDialog from '@/components/StockHistoryDialog';
 import { formatCurrency, unitLabels } from '@/lib/format';
@@ -26,6 +27,10 @@ export default function EstoquePage() {
   const [movementProduct, setMovementProduct] = useState<Product | null>(null);
   const [historyProduct, setHistoryProduct] = useState<Product | null>(null);
   const [showImport, setShowImport] = useState(false);
+  const [showRecover, setShowRecover] = useState(false);
+  // Produtos juntados por engano no envio dos registros antigos (ver findMergedProducts).
+  const [mergedCount, setMergedCount] = useState(0);
+  useEffect(() => { setMergedCount(findMergedProducts().length); }, [products]);
 
   const reload = () => setProducts(getProducts());
   useEffect(() => { reload(); }, []);
@@ -134,6 +139,19 @@ export default function EstoquePage() {
           </button>
         </div>
       </div>
+
+      {mergedCount > 0 && (
+        <div className="flex flex-col sm:flex-row sm:items-center gap-3 bg-warning/10 rounded-xl px-4 py-3 border border-warning/20">
+          <AlertTriangle className="w-5 h-5 flex-shrink-0 text-warning" />
+          <span className="text-sm font-medium flex-1">
+            {mergedCount} produto(s) vendidos aqui não estão mais na lista: foram juntados a outro produto de mesmo código.
+          </span>
+          <button onClick={() => setShowRecover(true)} className="btn-pdv-primary !py-2 !text-sm whitespace-nowrap">
+            Revisar e recuperar
+          </button>
+        </div>
+      )}
+      <RecoverMergedProductsDialog open={showRecover} onClose={() => setShowRecover(false)} />
 
       {negativeStockCount > 0 && (
         <div className="flex items-center gap-3 bg-destructive/10 text-destructive rounded-xl px-4 py-3 border border-destructive/20">

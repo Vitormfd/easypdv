@@ -23,6 +23,8 @@ import {
   saveSale,
   sendLocalOnlyRecords,
   uploadLocalOnlyRecords,
+  findMergedProducts,
+  recoverMergedProducts,
 } from "@/lib/store";
 import { configureOutbox, enqueue, getDoneEntries, getPendingEntries, resetOutboxForTests, type OutboxOp } from "@/lib/outbox";
 import { EMPTY_LOCAL_ONLY, getLocalOnly, updateSyncState } from "@/lib/sync-state";
@@ -81,6 +83,22 @@ describe("plan for records that only exist on this computer", () => {
     expect(isUuid(renamed)).toBe(true);
     expect(plan.send.products).toEqual([renamed]);
     expect(plan.newProductCodes.get(OLD_P2)).toBe("999001");
+  });
+
+  it("keeps a product that only shares the code with another one, giving it a new code", () => {
+    const plan = planLegacyRecords({
+      products: [
+        product(SRV_P, "100", { name: "Arroz 5kg" }),
+        product(OLD_P, "100", { name: "Suco Maratá Morango" }),
+        product(OLD_P2, "100", { name: "  arroz  5KG " }),
+      ],
+      customers: [], sales: [], debtPayments: [], adjustments: [],
+      candidates: candidates({ products: [OLD_P, OLD_P2] }),
+    }, gen);
+    expect(plan.drop.products).toEqual([OLD_P2]);
+    expect(plan.idMap.get(OLD_P2)).toBe(SRV_P);
+    expect(plan.send.products).toEqual([plan.idMap.get(OLD_P)]);
+    expect(plan.newProductCodes.get(OLD_P)).toBe("999001");
   });
 
   it("joins customers by CPF, or old ones by name and phone, but never new ones by name only", () => {
@@ -212,5 +230,54 @@ describe("sending old records from the store", () => {
     expect(result.error).toMatch(/duplicado/);
     // A venda depende do cliente: espera na fila, nada se perde.
     expect(getPendingEntries().map((e) => e.op.type)).toEqual(["customer.create", "sale.finalize"]);
+  });
+});
+
+describe("products merged by mistake", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    resetOutboxForTests();
+  });
+
+  const item = (productId: string, productName: string, quantity = 1, unitPrice = 5) =>
+    ({ productId, productName, quantity, unitPrice, subtotal: quantity * unitPrice });
+
+  function seed() {
+    localStorage.setItem("pdv_products", JSON.stringify([
+      product(SRV_P, "1", { name: "Farinha amarela" }),
+      product(SRV_C, "2", { name: "Linguiça de frango" }),
+    ]));
+    localStorage.setItem("pdv_sales", JSON.stringify([
+      sale("s1", 1.2, "2026-11-20T10:00:00Z", { items: [item(SRV_P, "Pão Francês", 2, 0.6), item(SRV_P, "Farinha amarela")] }),
+      sale("s2", 0.7, "2026-11-24T10:00:00Z", { items: [item(SRV_P, "Pao frances", 1, 0.7)] }),
+      sale("s3", 14, "2026-11-25T10:00:00Z", { items: [item(SRV_P, "Carne do sol", 0.3, 47)] }),
+      sale("s4", 28, "2026-11-25T11:00:00Z", { items: [item(SRV_C, "Linguiça de fogo", 1, 28)] }),
+    ]));
+  }
+
+  it("finds names sold that point to a product with another name", () => {
+    seed();
+    const found = findMergedProducts();
+    expect(found.map((c) => c.name)).toEqual(["Pao frances", "Carne do sol", "Linguiça de fogo"]);
+    expect(found[0]).toMatchObject({ sales: 2, price: 0.7, mergedIntoName: "Farinha amarela", similar: false, unit: "un" });
+    expect(found[1].unit).toBe("kg");
+    expect(found[2].similar).toBe(true);
+  });
+
+  it("re-creates the chosen products and points the sales back to them", () => {
+    seed();
+    const keys = findMergedProducts().filter((c) => !c.similar).map((c) => c.key);
+    expect(recoverMergedProducts(keys)).toBe(2);
+
+    const pao = getProducts().find((p) => p.name === "Pao frances")!;
+    expect(isUuid(pao.id)).toBe(true);
+    expect(pao).toMatchObject({ price: 0.7, stock: 0, unit: "un" });
+    expect(pao.code).not.toBe("1");
+    const sales = getAllSales();
+    const s1 = sales.find((s) => s.id === "s1")!;
+    expect(s1.items.map((i) => i.productId)).toEqual([pao.id, SRV_P]);
+    expect(sales.find((s) => s.id === "s4")!.items[0].productId).toBe(SRV_C);
+    expect(getPendingEntries().filter((e) => e.op.type === "product.create")).toHaveLength(2);
+    expect(findMergedProducts().map((c) => c.name)).toEqual(["Linguiça de fogo"]);
   });
 });

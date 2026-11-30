@@ -9,6 +9,7 @@ import type {
   PaymentEntry,
   StockMovement,
   StockMovementOrigin,
+  ProductUnit,
 } from '@/types/pdv';
 import { initializeSync, repairLocalSalesMissingItems } from './supabase/sync';
 import { PERSISTED_KEYS, storage } from './persist';
@@ -28,7 +29,7 @@ import {
 } from './outbox';
 import { getDebtSnapshot, getLocalOnly, isLocalOnly, removeLocalOnly } from './sync-state';
 import type { ReportHelpers } from './reports';
-import { isLegacyId, planLegacyRecords, remapDeep, type CandidateIds, type LegacyPlan } from './legacy-ids';
+import { isLegacyId, newUuid, normalizeName, planLegacyRecords, remapDeep, type CandidateIds, type LegacyPlan } from './legacy-ids';
 import {
   buildCreditStatement,
   clampDueDay,
@@ -72,11 +73,9 @@ function emitDataUpdated(key: string) {
   window.dispatchEvent(new CustomEvent('pdv:data-updated', { detail: { key } }));
 }
 
+/** Sempre UUID: o servidor não aceita outro formato. */
 function genId() {
-  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-    return crypto.randomUUID();
-  }
-  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+  return newUuid();
 }
 
 const round2 = (value: number) => Math.round(value * 100) / 100;
@@ -1082,6 +1081,153 @@ export function discardLocalOnlyRecords() {
   removeLocalOnly('adjustments', ids.adjustments);
   removeLocalOnly('debtPayments', ids.debtPayments);
   ['pdv_products', 'pdv_customers', 'pdv_sales', 'pdv_sale_adjustments', 'pdv_debt_payments'].forEach(emitDataUpdated);
+}
+
+// ---- Produtos juntados por engano ----
+
+/**
+ * Produto que existe nas vendas com um nome, mas cujo item aponta para outro
+ * produto, de nome diferente. Acontecia quando o envio dos registros antigos
+ * juntava produtos só por terem o mesmo código.
+ */
+export interface MergedProductCandidate {
+  /** Nome normalizado (identifica o candidato). */
+  key: string;
+  /** Nome como aparece na venda mais recente. */
+  name: string;
+  mergedIntoName: string;
+  mergedIntoCode: string;
+  sales: number;
+  lastSaleAt: string;
+  price: number;
+  cost?: number;
+  unit: ProductUnit;
+  /** Nome parecido com o do produto em que foi juntado: pode ser o mesmo produto com outro nome. */
+  similar: boolean;
+}
+
+const NON_PRODUCT_ITEM_IDS = new Set(['manual_debt', 'import']);
+
+/** Item de venda que aponta para um produto de outro nome (e nenhum produto tem o nome do item). */
+function mergedItemKey(item: { productId: string; productName: string }, byId: Map<string, Product>, names: Set<string>): string | null {
+  if (NON_PRODUCT_ITEM_IDS.has(item.productId)) return null;
+  const product = byId.get(item.productId);
+  const key = normalizeName(item.productName);
+  if (!product || !key || names.has(key) || normalizeName(product.name) === key) return null;
+  return key;
+}
+
+export function findMergedProducts(): MergedProductCandidate[] {
+  const products = getProducts();
+  const byId = new Map(products.map(p => [p.id, p]));
+  const names = new Set(products.map(p => normalizeName(p.name)));
+  const found = new Map<string, MergedProductCandidate & { into: Map<string, number> }>();
+
+  for (const sale of getStoredSales()) {
+    if (sale.isDebtPayment) continue;
+    for (const item of sale.items ?? []) {
+      const key = mergedItemKey(item, byId, names);
+      if (!key) continue;
+      let entry = found.get(key);
+      if (!entry) {
+        entry = {
+          key, name: item.productName.trim(), mergedIntoName: '', mergedIntoCode: '',
+          sales: 0, lastSaleAt: '', price: item.unitPrice, unit: 'un', similar: false, into: new Map(),
+        };
+        found.set(key, entry);
+      }
+      entry.sales += 1;
+      entry.into.set(item.productId, (entry.into.get(item.productId) ?? 0) + 1);
+      if (!Number.isInteger(Number(item.quantity))) entry.unit = 'kg';
+      if ((sale.createdAt ?? '') >= entry.lastSaleAt) {
+        entry.lastSaleAt = sale.createdAt ?? '';
+        entry.name = item.productName.trim();
+        entry.price = Number(item.unitPrice) || 0;
+        if (item.unitCost !== undefined) entry.cost = Number(item.unitCost) || 0;
+      }
+    }
+  }
+
+  return [...found.values()].map(({ into, ...entry }) => {
+    const mainId = [...into].sort((a, b) => b[1] - a[1])[0][0];
+    const target = byId.get(mainId)!;
+    const firstWord = (s: string) => normalizeName(s).split(' ')[0];
+    return {
+      ...entry,
+      mergedIntoName: target.name,
+      mergedIntoCode: target.code,
+      similar: firstWord(target.name) === firstWord(entry.name),
+    };
+  }).sort((a, b) => b.sales - a.sales);
+}
+
+/**
+ * Recria os produtos escolhidos (código novo, estoque zero, último preço de
+ * venda) e faz as vendas deste computador apontarem para eles de novo.
+ * Devolve quantos foram recriados.
+ */
+export function recoverMergedProducts(keys: string[]): number {
+  const wanted = new Set(keys);
+  const candidates = findMergedProducts().filter(c => wanted.has(c.key));
+  if (candidates.length === 0) return 0;
+
+  // Quem aponta para onde é decidido antes de criar os produtos novos.
+  const before = getProducts();
+  const byId = new Map(before.map(p => [p.id, p]));
+  const names = new Set(before.map(p => normalizeName(p.name)));
+
+  const newIds = new Map<string, string>();
+  for (const candidate of candidates) {
+    const product = saveProduct({
+      code: generateProductCode(),
+      name: candidate.name,
+      price: candidate.price,
+      cost: candidate.cost ?? 0,
+      stock: 0,
+      unit: candidate.unit,
+      minStock: 0,
+    });
+    newIds.set(candidate.key, product.id);
+  }
+
+  const remapItems = <T extends { productId: string; productName: string }>(items: T[] | undefined) => {
+    let changed = false;
+    const next = (items ?? []).map(item => {
+      const key = mergedItemKey(item, byId, names);
+      const id = key ? newIds.get(key) : undefined;
+      if (!id) return item;
+      changed = true;
+      return { ...item, productId: id };
+    });
+    return { next, changed };
+  };
+
+  let salesChanged = false;
+  const sales = getStoredSales().map(sale => {
+    if (sale.isDebtPayment) return sale;
+    const { next, changed } = remapItems(sale.items);
+    if (!changed) return sale;
+    salesChanged = true;
+    return { ...sale, items: next };
+  });
+  if (salesChanged) {
+    set('pdv_sales', sales);
+    emitDataUpdated('pdv_sales');
+  }
+
+  let adjustmentsChanged = false;
+  const adjustments = getSaleAdjustments().map(adjustment => {
+    const { next, changed } = remapItems(adjustment.items);
+    if (!changed) return adjustment;
+    adjustmentsChanged = true;
+    return { ...adjustment, items: next };
+  });
+  if (adjustmentsChanged) {
+    set('pdv_sale_adjustments', adjustments);
+    emitDataUpdated('pdv_sale_adjustments');
+  }
+
+  return candidates.length;
 }
 
 // ---- Dívida dos clientes ----
