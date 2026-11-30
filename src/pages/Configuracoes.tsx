@@ -5,6 +5,9 @@ import { Link } from 'react-router-dom';
 import { themes, getStoredThemeId, applyTheme } from '@/lib/themes';
 import { isSoundEnabled, setSoundEnabled } from '@/lib/sounds';
 import { CreditRulesCard } from '@/components/config/CreditRulesCard';
+import ReleaseNotesDialog from '@/components/ReleaseNotesDialog';
+import { LATEST_RELEASE, markReleaseSeen } from '@/lib/release-notes';
+import { useAuth } from '@/hooks/useAuth';
 import { getSystemName, setSystemName, isAutoPrintEnabled, setAutoPrintEnabled, isBackupOnCloseEnabled, setBackupOnCloseEnabled, getMaxDiscountPercent, setMaxDiscountPercent } from '@/lib/store';
 export default function ConfiguracoesPage() {
   const [activeTheme, setActiveTheme] = useState(getStoredThemeId());
@@ -13,6 +16,8 @@ export default function ConfiguracoesPage() {
   const [backupOnClose, setBackupOnClose] = useState(isBackupOnCloseEnabled());
   const [storeName, setStoreName] = useState(getSystemName());
   const [maxDiscount, setMaxDiscount] = useState(() => String(getMaxDiscountPercent()));
+  const [showRelease, setShowRelease] = useState(false);
+  const { user } = useAuth();
 
   const handleMaxDiscount = (value: string) => {
     setMaxDiscount(value);
@@ -98,6 +103,26 @@ export default function ConfiguracoesPage() {
       </div>
 
       <CreditRulesCard />
+
+      {LATEST_RELEASE && (
+        <div className="card-pdv p-5">
+          <div className="flex items-center justify-between gap-4">
+            <div>
+              <p className="font-semibold">✨ Novidades</p>
+              <p className="text-sm text-muted-foreground">Veja o que mudou na última versão do sistema</p>
+            </div>
+            <button onClick={() => setShowRelease(true)} className="px-4 py-2 rounded-lg border border-border text-sm font-medium hover:bg-muted transition-colors">
+              Ver novidades
+            </button>
+          </div>
+          <ReleaseNotesDialog
+            release={LATEST_RELEASE}
+            open={showRelease}
+            onConfirm={() => { markReleaseSeen(user?.id); setShowRelease(false); }}
+            onLater={() => setShowRelease(false)}
+          />
+        </div>
+      )}
 
       {/* Som */}
       <div className="card-pdv p-5">

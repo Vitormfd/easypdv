@@ -1,9 +1,14 @@
-import { ReactNode, useState } from 'react';
+import { ReactNode, useEffect, useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { ShoppingCart, Package, Users, BarChart3, Menu, X, Trophy, ShoppingBasket, Settings2, Archive, FileText, CalendarClock, LogOut, LayoutDashboard } from 'lucide-react';
 import { getSystemName } from '@/lib/store';
 import { useAuth } from '@/hooks/useAuth';
 import SyncStatus from '@/components/SyncStatus';
+import ReleaseNotesDialog from '@/components/ReleaseNotesDialog';
+import { hasUnseenRelease, LATEST_RELEASE, markReleaseSeen } from '@/lib/release-notes';
+
+/** "Ver depois": não mostra de novo até o app ser aberto outra vez. */
+let releaseDismissedThisSession = false;
 
 const navItems = [
   { to: '/', label: 'Caixa', icon: ShoppingCart },
@@ -23,6 +28,11 @@ export default function Layout({ children }: { children: ReactNode }) {
   const navigate = useNavigate();
   const { user, signOut } = useAuth();
   const [menuOpen, setMenuOpen] = useState(false);
+  const [showRelease, setShowRelease] = useState(false);
+
+  useEffect(() => {
+    if (user?.id && !releaseDismissedThisSession && hasUnseenRelease(user.id)) setShowRelease(true);
+  }, [user?.id]);
 
   const handleLogout = async () => {
     try {
@@ -117,6 +127,15 @@ export default function Layout({ children }: { children: ReactNode }) {
       )}
 
       {/* Content */}
+      {LATEST_RELEASE && (
+        <ReleaseNotesDialog
+          release={LATEST_RELEASE}
+          open={showRelease}
+          onConfirm={() => { markReleaseSeen(user?.id); setShowRelease(false); }}
+          onLater={() => { releaseDismissedThisSession = true; setShowRelease(false); }}
+        />
+      )}
+
       <main className="flex-1 p-4 md:p-6 max-w-7xl mx-auto w-full">
         {children}
       </main>
