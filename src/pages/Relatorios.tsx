@@ -139,7 +139,12 @@ function RelatoriosContent() {
         {[
           { label: 'Vendido no fiado', value: formatCurrency(report.fiadoGiven) },
           { label: 'Fiado recebido', value: `${formatCurrency(report.receivedFromDebts)} (${report.debtPaymentsCount})` },
-          { label: 'Descontos concedidos', value: formatCurrency(report.discounts) },
+          {
+            label: 'Descontos concedidos',
+            value: report.promotionDiscounts > 0
+              ? `${formatCurrency(report.discounts)} (promoções ${formatCurrency(report.promotionDiscounts)})`
+              : formatCurrency(report.discounts),
+          },
           { label: 'Acréscimos', value: formatCurrency(report.surcharges) },
         ].map((kpi, i) => (
           <div key={i} className="rounded-xl border border-border bg-card px-4 py-3">

@@ -43,7 +43,10 @@ export interface SalesReport {
   receivedFromDebts: number;
   debtPaymentsCount: number;
   fiadoGiven: number;
+  /** Todos os descontos: da venda, do item e das promoções. */
   discounts: number;
+  /** Parte dos descontos que veio de promoções. */
+  promotionDiscounts: number;
   surcharges: number;
   cogs: number;
   grossProfit: number;
@@ -87,6 +90,7 @@ export function buildSalesReport(sales: Sale[], helpers: ReportHelpers): SalesRe
   let debtPaymentsCount = 0;
   let fiadoGiven = 0;
   let discounts = 0;
+  let promotionDiscounts = 0;
   let surcharges = 0;
   let cogs = 0;
   let itemsWithCurrentCost = 0;
@@ -131,6 +135,7 @@ export function buildSalesReport(sales: Sale[], helpers: ReportHelpers): SalesRe
     for (const item of items) {
       const gross = item.quantity * item.unitPrice;
       if (gross > item.subtotal) discounts += gross - item.subtotal;
+      promotionDiscounts += item.promoDiscount ?? 0;
       if (NON_PRODUCT_IDS.has(item.productId)) continue;
 
       let unitCost = item.unitCost;
@@ -171,6 +176,7 @@ export function buildSalesReport(sales: Sale[], helpers: ReportHelpers): SalesRe
     debtPaymentsCount,
     fiadoGiven: round2(fiadoGiven),
     discounts: round2(discounts),
+    promotionDiscounts: round2(promotionDiscounts),
     surcharges: round2(surcharges),
     cogs: round2(cogs),
     grossProfit: round2(grossProfit),

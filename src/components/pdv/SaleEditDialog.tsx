@@ -2,6 +2,7 @@ import { useState, useMemo, useEffect } from 'react';
 import { X, Plus, Minus, Trash2, Search, AlertTriangle, History } from 'lucide-react';
 import type { Sale, PaymentEntry, PaymentMethod, SaleItem } from '@/types/pdv';
 import { getProducts, saveSaleAdjustment, getAdjustmentsForSale, getLatestSaleItems } from '@/lib/store';
+import { describePromotion, isPromotionActive, priceLine, promotionDiscount } from '@/lib/promotions';
 import { formatCurrency, paymentMethodLabels, formatDateTime } from '@/lib/format';
 import { toast } from 'sonner';
 import { fitPaymentsToTotal, sumPayments } from '@/lib/payments';
@@ -104,16 +105,37 @@ export default function SaleEditDialog({ sale, onClose, onSaved }: Props) {
     setPayments(prev => prev.filter(p => p.method !== method));
   };
 
+  const saleDate = new Date(sale.createdAt);
+
+  /**
+   * Recalcula o item com a nova quantidade. A promoção é a do produto que
+   * valia no dia da venda; se o produto não tem mais promoção, o desconto da
+   * promoção original é mantido na proporção da quantidade.
+   */
+  const repriceItem = (item: EditItem, qty: number): EditItem => {
+    const product = products.find(p => p.id === item.productId);
+    const promo = product && isPromotionActive(product.promotion, saleDate) ? product.promotion : undefined;
+    let promoDiscount = 0;
+    let promoLabel: string | undefined;
+    if (promo && product) {
+      promoDiscount = Math.min(qty * item.unitPrice, promotionDiscount(promo, item.unitPrice, qty));
+      if (promoDiscount > 0) promoLabel = describePromotion(promo, product.unit);
+    } else if (item.promoDiscount && item.quantity > 0) {
+      promoDiscount = +(item.promoDiscount * qty / item.quantity).toFixed(2);
+      promoLabel = item.promoLabel;
+    }
+    const subtotal = +((qty * item.unitPrice - promoDiscount) * (1 - (item.discount ?? 0) / 100)).toFixed(2);
+    const { promoDiscount: _oldDiscount, promoLabel: _oldLabel, ...rest } = item;
+    void _oldDiscount; void _oldLabel;
+    return { ...rest, quantity: qty, subtotal, ...(promoDiscount > 0 ? { promoDiscount, promoLabel } : {}) };
+  };
+
   const updateQty = (productId: string, qty: number) => {
     if (qty <= 0) {
       setItems(prev => prev.filter(i => i.productId !== productId));
       return;
     }
-    setItems(prev => prev.map(i =>
-      i.productId === productId
-        ? { ...i, quantity: qty, subtotal: +(qty * i.unitPrice * (1 - (i.discount ?? 0) / 100)).toFixed(2) }
-        : i
-    ));
+    setItems(prev => prev.map(i => i.productId === productId ? repriceItem(i, qty) : i));
   };
 
   const removeItem = (productId: string) => {
@@ -123,13 +145,15 @@ export default function SaleEditDialog({ sale, onClose, onSaved }: Props) {
   const addProduct = (productId: string) => {
     const product = products.find(p => p.id === productId);
     if (!product) return;
+    const pricing = priceLine(product, 1, 0, saleDate);
     setItems(prev => [...prev, {
       productId: product.id,
       productName: product.name,
       quantity: 1,
       unitPrice: product.price,
-      subtotal: product.price,
+      subtotal: pricing.subtotal,
       unitCost: product.cost ?? 0,
+      ...(pricing.promoDiscount > 0 ? { promoDiscount: pricing.promoDiscount, promoLabel: pricing.promoLabel } : {}),
     }]);
     setSearch('');
   };
@@ -292,6 +316,9 @@ export default function SaleEditDialog({ sale, onClose, onSaved }: Props) {
                         {isChanged && <span className="text-[10px] bg-warning/10 text-warning px-1.5 py-0.5 rounded font-semibold">ALTERADO</span>}
                       </div>
                       <p className="text-xs text-muted-foreground tabular-nums">{formatCurrency(item.unitPrice)} un</p>
+                      {item.promoDiscount ? (
+                        <p className="text-xs font-semibold text-success">🏷️ {item.promoLabel} (-{formatCurrency(item.promoDiscount)})</p>
+                      ) : null}
                     </div>
                     <div className="flex items-center gap-1">
                       <button onClick={() => updateQty(item.productId, item.quantity - 1)} className="w-7 h-7 rounded-lg bg-card border border-border flex items-center justify-center hover:bg-muted active:scale-95 transition-all">

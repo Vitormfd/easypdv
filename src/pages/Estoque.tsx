@@ -8,17 +8,21 @@ import StockHistoryDialog from '@/components/StockHistoryDialog';
 import { formatCurrency, unitLabels } from '@/lib/format';
 import { exportProductsToExcel } from '@/lib/exportExcel';
 import { toast } from 'sonner';
+import { PromotionFields } from '@/components/estoque/PromotionFields';
+import { emptyPromotionForm, formToPromotion, promotionToForm } from '@/components/estoque/promotion-form';
+import { describePromotion, describePromotionPeriod, isPromotionActive, isPromotionExpired, isPromotionScheduled, validatePromotion } from '@/lib/promotions';
 
 const emptyForm = { name: '', code: '', barcode: '', price: 0, cost: 0, stock: 0, unit: 'un' as ProductUnit, minStock: 5, expiryDate: '' };
 
 export default function EstoquePage() {
   const [products, setProducts] = useState<Product[]>([]);
   const [search, setSearch] = useState('');
-  const [stockFilter, setStockFilter] = useState<'all' | 'low' | 'ok'>('all');
+  const [stockFilter, setStockFilter] = useState<'all' | 'low' | 'ok' | 'promo'>('all');
   const [unitFilter, setUnitFilter] = useState<string>('all');
   const [showForm, setShowForm] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [form, setForm] = useState(emptyForm);
+  const [promoForm, setPromoForm] = useState(emptyPromotionForm);
   const [movementProduct, setMovementProduct] = useState<Product | null>(null);
   const [historyProduct, setHistoryProduct] = useState<Product | null>(null);
   const [showImport, setShowImport] = useState(false);
@@ -44,7 +48,9 @@ export default function EstoquePage() {
     const matchSearch = !search.trim() || p.name.toLowerCase().includes(search.toLowerCase()) ||
       p.code.toLowerCase().includes(search.toLowerCase()) ||
       (p.barcode && p.barcode.includes(search));
-    const matchStock = stockFilter === 'all' || (stockFilter === 'low' ? isActive && p.stock <= p.minStock : isActive && p.stock > p.minStock);
+    const matchStock = stockFilter === 'all'
+      || (stockFilter === 'promo' ? !!p.promotion && !isPromotionExpired(p.promotion)
+        : stockFilter === 'low' ? isActive && p.stock <= p.minStock : isActive && p.stock > p.minStock);
     const matchUnit = unitFilter === 'all' || p.unit === unitFilter;
     return matchSearch && matchStock && matchUnit;
   }), [products, search, stockFilter, unitFilter]);
@@ -55,9 +61,16 @@ export default function EstoquePage() {
     if (!form.name || !form.code) { toast.error('Preencha nome e código'); return; }
     const conflict = findProductConflict({ code: form.code, barcode: form.barcode }, editingId ?? undefined);
     if (conflict) { toast.error(conflict); return; }
-    const data: any = { ...form };
+    const promotion = formToPromotion(promoForm);
+    if (promotion) {
+      const promoError = validatePromotion(promotion, form.price, form.unit);
+      if (promoError) { toast.error(promoError); return; }
+    }
+    const data: any = { ...form, promotion };
     if (!data.barcode) delete data.barcode;
     if (!data.expiryDate) delete data.expiryDate;
+    // Na edição, "sem promoção" precisa ir para o servidor para apagar a antiga.
+    if (!promotion && !editingId) delete data.promotion;
     if (editingId) {
       // O estoque só muda por movimentação (entrada, saída ou inventário).
       delete data.stock;
@@ -68,6 +81,7 @@ export default function EstoquePage() {
       toast.success('Produto cadastrado');
     }
     setForm(emptyForm);
+    setPromoForm(emptyPromotionForm);
     setShowForm(false);
     setEditingId(null);
     reload();
@@ -78,6 +92,7 @@ export default function EstoquePage() {
       name: p.name, code: p.code, barcode: p.barcode || '', price: p.price, cost: p.cost,
       stock: p.stock, unit: p.unit, minStock: p.minStock, expiryDate: p.expiryDate || ''
     });
+    setPromoForm(promotionToForm(p.promotion));
     setEditingId(p.id);
     setShowForm(true);
   };
@@ -114,7 +129,7 @@ export default function EstoquePage() {
           <button onClick={() => setShowImport(true)} className="btn-pdv-primary !bg-accent !text-base !py-3">
             <Upload className="w-5 h-5" /> Importar
           </button>
-          <button onClick={() => { setForm(emptyForm); setEditingId(null); setShowForm(true); }} className="btn-pdv-primary !text-base !py-3">
+          <button onClick={() => { setForm(emptyForm); setPromoForm(emptyPromotionForm); setEditingId(null); setShowForm(true); }} className="btn-pdv-primary !text-base !py-3">
             <Plus className="w-5 h-5" /> Novo Produto
           </button>
         </div>
@@ -143,7 +158,7 @@ export default function EstoquePage() {
           <input type="text" placeholder="Buscar produto ou código de barras..." className="input-pdv pl-12" value={search} onChange={e => setSearch(e.target.value)} />
         </div>
         <div className="flex flex-wrap gap-2">
-          {([['all', 'Todos'], ['low', '⚠ Estoque Baixo'], ['ok', '✓ Estoque OK']] as const).map(([key, label]) => (
+          {([['all', 'Todos'], ['low', '⚠ Estoque Baixo'], ['ok', '✓ Estoque OK'], ['promo', '🏷️ Em promoção']] as const).map(([key, label]) => (
             <button key={key} onClick={() => setStockFilter(key)}
               className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-all ${stockFilter === key ? 'bg-primary text-primary-foreground' : 'bg-muted text-muted-foreground hover:text-foreground'}`}>
               {label}
@@ -184,6 +199,11 @@ export default function EstoquePage() {
                     </p>
                     <p className="text-xs text-muted-foreground sm:hidden">#{p.code}</p>
                     {p.barcode && <p className="text-xs text-muted-foreground">⊟ {p.barcode}</p>}
+                    {p.promotion && !isPromotionExpired(p.promotion) && (
+                      <p className={`text-xs font-semibold ${isPromotionActive(p.promotion) ? 'text-success' : 'text-muted-foreground'}`}>
+                        🏷️ {describePromotion(p.promotion, p.unit)} • {isPromotionScheduled(p.promotion) ? 'começa ' : ''}{describePromotionPeriod(p.promotion)}
+                      </p>
+                    )}
                   </td>
                   <td className="px-4 py-3 text-sm text-muted-foreground hidden sm:table-cell">#{p.code}</td>
                   <td className="px-4 py-3 text-sm font-semibold text-right tabular-nums">{formatCurrency(p.price)}</td>
@@ -299,6 +319,7 @@ export default function EstoquePage() {
                   <input className="input-pdv" type="number" step="1" min="0" value={form.minStock || ''} onChange={e => setForm({...form, minStock: parseFloat(e.target.value) || 0})} />
                 </div>
               </div>
+              <PromotionFields value={promoForm} onChange={setPromoForm} regularPrice={form.price} cost={form.cost} unit={form.unit} />
             </div>
             <button onClick={handleSave} className="btn-pdv-primary w-full">
               {editingId ? 'Salvar Alterações' : 'Cadastrar Produto'}

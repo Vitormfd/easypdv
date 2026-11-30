@@ -1,7 +1,9 @@
 import { useState, useEffect, useMemo } from 'react';
 import { Plus, Phone, X, DollarSign, MessageCircle, Send, AlertTriangle, Clock, Filter, ChevronDown, ChevronUp, Edit2, Ban, CheckCircle, User, MapPin, FileText, Upload, Smartphone, CreditCard, Wallet, Search, Download, Eye, EyeOff } from 'lucide-react';
 import type { Customer, CustomerStatus, PaymentMethod } from '@/types/pdv';
-import { getCustomers, saveCustomer, updateCustomer, getSales, getDebtPayments, saveDebtPayment, getCustomerDebt, saveSale } from '@/lib/store';
+import { getCustomers, saveCustomer, updateCustomer, getSales, getDebtPayments, saveDebtPayment, getCustomerDebt, saveSale, getCustomerCredit, getCreditRules } from '@/lib/store';
+import { CreditStatements, OverdueBuckets } from '@/components/clientes/CreditStatements';
+import { formatDueDate } from '@/lib/credit-statement';
 import { formatCurrency, formatDate, paymentMethodLabels } from '@/lib/format';
 import { generateDebtMessage, openWhatsApp, getDaysSinceLastPurchase, getCollectionThresholds, setCollectionThresholds } from '@/lib/whatsapp';
 import { getCreditStatusColor, getMonthlyFiadoTotal } from '@/lib/credit';
@@ -18,7 +20,7 @@ export default function ClientesPage() {
   const [editingCustomer, setEditingCustomer] = useState<Customer | null>(null);
   const [formData, setFormData] = useState({
     name: '', phone: '', address: '', cpf: '', notes: '',
-    creditLimit: '', monthlyLimit: '', status: 'active' as CustomerStatus,
+    creditLimit: '', monthlyLimit: '', dueDay: '', status: 'active' as CustomerStatus,
   });
   const [selectedCustomer, setSelectedCustomer] = useState<Customer | null>(null);
   const [paymentAmount, setPaymentAmount] = useState(0);
@@ -30,7 +32,7 @@ export default function ClientesPage() {
   const [showThresholds, setShowThresholds] = useState(false);
   const [thresholdDays, setThresholdDays] = useState(7);
   const [thresholdAmount, setThresholdAmount] = useState(100);
-  const [filter, setFilter] = useState<'all' | 'debtors' | 'recommended' | 'blocked'>('all');
+  const [filter, setFilter] = useState<'all' | 'debtors' | 'overdue' | 'recommended' | 'blocked'>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [visibleCount, setVisibleCount] = useState(50);
   const [showImport, setShowImport] = useState(false);
@@ -52,7 +54,7 @@ export default function ClientesPage() {
     const handleDataUpdated = (event: Event) => {
       const customEvent = event as CustomEvent<{ key?: string }>;
       const key = customEvent.detail?.key;
-      if (key === 'pdv_customers' || key === 'pdv_sales' || key === 'pdv_debt_payments') {
+      if (key === 'pdv_customers' || key === 'pdv_sales' || key === 'pdv_debt_payments' || key === 'pdv_credit_rules') {
         reload();
       }
     };
@@ -70,7 +72,7 @@ export default function ClientesPage() {
   }, [hideCardValues]);
 
   const resetForm = () => {
-    setFormData({ name: '', phone: '', address: '', cpf: '', notes: '', creditLimit: '', monthlyLimit: '', status: 'active' });
+    setFormData({ name: '', phone: '', address: '', cpf: '', notes: '', creditLimit: '', monthlyLimit: '', dueDay: '', status: 'active' });
     setEditingCustomer(null);
     setShowForm(false);
   };
@@ -84,7 +86,7 @@ export default function ClientesPage() {
     setFormData({
       name: c.name, phone: c.phone, address: c.address || '', cpf: c.cpf || '',
       notes: c.notes || '', creditLimit: c.creditLimit?.toString() || '',
-      monthlyLimit: c.monthlyLimit?.toString() || '', status: c.status || 'active',
+      monthlyLimit: c.monthlyLimit?.toString() || '', dueDay: c.dueDay?.toString() || '', status: c.status || 'active',
     });
     setEditingCustomer(c);
     setShowForm(true);
@@ -100,6 +102,7 @@ export default function ClientesPage() {
       notes: formData.notes.trim() || undefined,
       creditLimit: formData.creditLimit ? parseFloat(formData.creditLimit) : undefined,
       monthlyLimit: formData.monthlyLimit ? parseFloat(formData.monthlyLimit) : undefined,
+      dueDay: formData.dueDay ? Math.min(28, Math.max(1, parseInt(formData.dueDay, 10) || 1)) : undefined,
       status: formData.status,
     };
     if (editingCustomer) {
@@ -208,7 +211,7 @@ export default function ClientesPage() {
       .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
 
   const getCustomerTotalPurchased = (customerId: string) =>
-    getSales().filter(s => s.customerId === customerId).reduce((a, s) => a + s.total, 0);
+    getSales().filter(s => s.customerId === customerId && !s.isDebtPayment).reduce((a, s) => a + s.total, 0);
 
   const getCustomerTotalPaid = (customerId: string) =>
     getDebtPayments().filter(p => p.customerId === customerId).reduce((a, p) => a + p.amount, 0);
@@ -237,9 +240,21 @@ export default function ClientesPage() {
 
   const blockedCustomers = useMemo(() => customers.filter(c => c.status === 'blocked'), [customers]);
 
+  const overdueCustomers = useMemo(() =>
+    customers
+      .map(c => ({ ...c, credit: getCustomerCredit(c.id) }))
+      .filter(c => c.credit.overdueAmount > 0)
+      .map(c => ({ ...c, debt: getCustomerDebt(c.id), daysSince: getDaysSinceLastPurchase(c.id) }))
+      .sort((a, b) => b.credit.maxDaysLate - a.credit.maxDaysLate),
+    [customers]
+  );
+  const totalOverdue = overdueCustomers.reduce((acc, c) => acc + c.credit.overdueAmount, 0);
+  const creditRules = getCreditRules();
+
   const displayedCustomers = useMemo(() => {
     let list;
     if (filter === 'debtors') list = debtors;
+    else if (filter === 'overdue') list = overdueCustomers;
     else if (filter === 'recommended') list = recommendedCustomers;
     else if (filter === 'blocked') list = blockedCustomers.map(c => ({ ...c, debt: getCustomerDebt(c.id), daysSince: getDaysSinceLastPurchase(c.id) }));
     else list = customers.map(c => ({ ...c, debt: getCustomerDebt(c.id), daysSince: getDaysSinceLastPurchase(c.id) }));
@@ -253,7 +268,7 @@ export default function ClientesPage() {
       );
     }
     return list.sort((a, b) => a.name.localeCompare(b.name, 'pt-BR', { sensitivity: 'base' }));
-  }, [filter, customers, debtors, recommendedCustomers, blockedCustomers, searchQuery]);
+  }, [filter, customers, debtors, overdueCustomers, recommendedCustomers, blockedCustomers, searchQuery]);
 
   const totalDebt = debtors.reduce((acc, c) => acc + c.debt, 0);
 
@@ -306,7 +321,7 @@ export default function ClientesPage() {
       )}
 
       {/* Summary cards */}
-      <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
+      <div className="grid grid-cols-2 md:grid-cols-6 gap-3">
         <div className="card-pdv p-4 text-center">
           <p className="text-xs text-muted-foreground uppercase tracking-wide">Total Clientes</p>
           <p className="text-2xl font-extrabold tabular-nums">{customers.length}</p>
@@ -318,6 +333,11 @@ export default function ClientesPage() {
         <div className="card-pdv p-4 text-center border-destructive/20">
           <p className="text-xs text-muted-foreground uppercase tracking-wide">Total em Dívidas</p>
           <p className="text-2xl font-extrabold tabular-nums text-destructive">{mask(formatCurrency(totalDebt))}</p>
+        </div>
+        <div className="card-pdv p-4 text-center border-destructive/20">
+          <p className="text-xs text-muted-foreground uppercase tracking-wide">Vencido</p>
+          <p className="text-2xl font-extrabold tabular-nums text-destructive">{mask(formatCurrency(totalOverdue))}</p>
+          <p className="text-xs text-muted-foreground">{overdueCustomers.length} {overdueCustomers.length === 1 ? 'cliente' : 'clientes'}</p>
         </div>
         <div className="card-pdv p-4 text-center border-warning/20">
           <p className="text-xs text-muted-foreground uppercase tracking-wide">Cobrança Recomendada</p>
@@ -413,6 +433,7 @@ export default function ClientesPage() {
         {[
           { key: 'all' as const, label: 'Todos', count: customers.length },
           { key: 'debtors' as const, label: 'Devedores', count: debtors.length },
+          { key: 'overdue' as const, label: 'Vencidos', count: overdueCustomers.length },
           { key: 'recommended' as const, label: 'Cobrar', count: recommendedCustomers.length },
           { key: 'blocked' as const, label: 'Bloqueados', count: blockedCustomers.length },
         ].map(tab => (
@@ -424,6 +445,13 @@ export default function ClientesPage() {
           </button>
         ))}
       </div>
+
+      {filter === 'overdue' && overdueCustomers.length > 0 && (
+        <OverdueBuckets
+          customers={overdueCustomers}
+          mask={mask}
+        />
+      )}
 
       {/* Customer list */}
       <div className="card-pdv divide-y divide-border">
@@ -437,6 +465,7 @@ export default function ClientesPage() {
             const isBlocked = c.status === 'blocked';
             const limit = c.creditLimit;
             const remaining = limit ? Math.max(0, limit - c.debt) : null;
+            const credit = getCustomerCredit(c.id);
             return (
               <div key={c.id} className={`flex items-center gap-2 ${isBlocked ? 'opacity-60' : ''}`}>
                 <button onClick={() => setSelectedCustomer(c)}
@@ -454,6 +483,13 @@ export default function ClientesPage() {
                     <div className="flex items-center gap-2 text-xs text-muted-foreground flex-wrap">
                       {c.phone && <span><Phone className="w-3 h-3 inline mr-0.5" />{c.phone}</span>}
                       {c.daysSince !== null && <span><Clock className="w-3 h-3 inline mr-0.5" />{c.daysSince}d</span>}
+                      {credit.overdueAmount > 0 ? (
+                        <span className="font-semibold text-destructive">
+                          Vencido {mask(formatCurrency(credit.overdueAmount))} há {credit.maxDaysLate}d
+                        </span>
+                      ) : credit.nextDue ? (
+                        <span>Vence {formatDueDate(credit.nextDue.dueDate)}</span>
+                      ) : null}
                       {limit != null && limit > 0 && (
                         <span className={`font-medium ${statusColor === 'red' ? 'text-destructive' : statusColor === 'yellow' ? 'text-warning' : 'text-muted-foreground'}`}>
                           Limite: {mask(formatCurrency(remaining ?? 0))} restante
@@ -525,6 +561,11 @@ export default function ClientesPage() {
                   <div>
                     <label className="text-sm font-medium mb-1 block">Limite mensal (R$)</label>
                     <input className="input-pdv" type="number" value={formData.monthlyLimit} onChange={e => setFormData(f => ({ ...f, monthlyLimit: e.target.value }))} placeholder="Sem limite" min={0} step={10} />
+                  </div>
+                  <div className="col-span-2">
+                    <label className="text-sm font-medium mb-1 block" htmlFor="customer-due-day">Dia de vencimento do fiado</label>
+                    <input id="customer-due-day" className="input-pdv" type="number" value={formData.dueDay} onChange={e => setFormData(f => ({ ...f, dueDay: e.target.value }))} placeholder={`Padrão da loja (dia ${creditRules.dueDay})`} min={1} max={28} step={1} />
+                    <p className="text-xs text-muted-foreground mt-1">As compras de um mês vencem neste dia do mês seguinte. De 1 a 28.</p>
                   </div>
                 </div>
               </div>
@@ -611,6 +652,7 @@ export default function ClientesPage() {
             {/* Financial summary */}
             {(() => {
               const debt = getCustomerDebt(selectedCustomer.id);
+              const credit = getCustomerCredit(selectedCustomer.id);
               const days = getDaysSinceLastPurchase(selectedCustomer.id);
               const totalPurchased = getCustomerTotalPurchased(selectedCustomer.id);
               const totalPaid = getCustomerTotalPaid(selectedCustomer.id);
@@ -630,6 +672,18 @@ export default function ClientesPage() {
                       <p className="text-2xl font-extrabold tabular-nums">
                         {debt > 0 ? maskCard(formatCurrency(debt)) : 'Em dia ✓'}
                       </p>
+                      {credit.chargesOpen > 0 && (
+                        <p className="text-xs font-semibold mt-0.5">Inclui {maskCard(formatCurrency(credit.chargesOpen))} de multa e juros</p>
+                      )}
+                      {credit.overdueAmount > 0 ? (
+                        <p className="text-xs font-semibold mt-0.5">
+                          Vencido: {maskCard(formatCurrency(credit.overdueAmount))} há {credit.maxDaysLate} {credit.maxDaysLate === 1 ? 'dia' : 'dias'}
+                        </p>
+                      ) : credit.nextDue ? (
+                        <p className="text-xs opacity-80 mt-0.5">
+                          Próximo vencimento: {formatDueDate(credit.nextDue.dueDate)} ({maskCard(formatCurrency(credit.nextDue.amount))})
+                        </p>
+                      ) : null}
                       {days !== null && (
                         <p className="text-xs opacity-70 mt-0.5 flex items-center gap-1">
                           <Clock className="w-3 h-3" /> Última compra fiado: {days === 0 ? 'hoje' : `${days} dias atrás`}
@@ -739,6 +793,8 @@ export default function ClientesPage() {
                 </button>
               </div>
             )}
+
+            <CreditStatements credit={getCustomerCredit(selectedCustomer.id)} mask={maskCard} />
 
             {/* Sales history */}
             <div>

@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer } from 'recharts';
 import { TrendingUp, TrendingDown, ShoppingCart, Receipt, DollarSign, BookOpen, AlertTriangle, Archive, Package, Users, Percent } from 'lucide-react';
-import { getAllSales, getCustomerDebt, getCustomers, getOpenRegisterTotals, getProducts, getReportHelpers } from '@/lib/store';
+import { getAllSales, getCustomerCredit, getCustomerDebt, getCustomers, getOpenRegisterTotals, getProducts, getReportHelpers } from '@/lib/store';
 import { buildSalesReport } from '@/lib/reports';
 import { formatCurrency } from '@/lib/format';
 
@@ -66,7 +66,7 @@ export default function PainelPage() {
     const cancelledToday = todaySales.filter(s => s.status === 'cancelled');
 
     const debtors = getCustomers()
-      .map(c => ({ id: c.id, name: c.name, debt: getCustomerDebt(c.id) }))
+      .map(c => ({ id: c.id, name: c.name, debt: getCustomerDebt(c.id), overdue: getCustomerCredit(c.id).overdueAmount }))
       .filter(c => c.debt > 0.004)
       .sort((a, b) => b.debt - a.debt);
 
@@ -131,7 +131,9 @@ export default function PainelPage() {
         {[
           { label: 'Recebido hoje', value: formatCurrency(today.received), hint: `Vendas ${formatCurrency(today.receivedFromSales)} + fiado ${formatCurrency(today.receivedFromDebts)}`, icon: DollarSign },
           { label: 'Vendido no fiado', value: formatCurrency(today.fiadoGiven), hint: 'Hoje', icon: BookOpen },
-          { label: 'Fiado a receber', value: formatCurrency(data.totalDebt), hint: `${data.debtors.length} cliente(s) devendo`, icon: Users },
+          { label: 'Fiado a receber', value: formatCurrency(data.totalDebt), hint: data.debtors.some(d => d.overdue > 0)
+            ? `Vencido: ${formatCurrency(data.debtors.reduce((acc, d) => acc + d.overdue, 0))} • ${data.debtors.filter(d => d.overdue > 0).length} cliente(s)`
+            : `${data.debtors.length} cliente(s) devendo`, icon: Users },
           { label: 'Canceladas hoje', value: String(data.cancelledToday.length), hint: data.cancelledToday.length ? 'Veja os motivos nas vendas do dia' : 'Nenhuma', icon: AlertTriangle },
         ].map(kpi => (
           <div key={kpi.label} className="rounded-xl border border-border bg-card px-4 py-3">

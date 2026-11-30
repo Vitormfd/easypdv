@@ -70,6 +70,9 @@ const ReceiptPrint = forwardRef<HTMLDivElement, Props>(({ sale, marketName }, re
             {item.quantity} x {formatCurrency(item.unitPrice)}
             {item.discount ? ` (-${item.discount}%)` : ''}
           </div>
+          {item.promoDiscount ? (
+            <div className="r-item-detail">Promo: {item.promoLabel} -{formatCurrency(item.promoDiscount)}</div>
+          ) : null}
         </div>
       ))}
 

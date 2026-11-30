@@ -1,11 +1,12 @@
 import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import { Search, Plus, Minus, Trash2, ShoppingCart, DollarSign, Smartphone, CreditCard, BookOpen, Check, Wallet, AlertTriangle, Printer, PlusCircle, Percent } from 'lucide-react';
 import type { CartItem, PaymentMethod, PaymentEntry, Customer, Product, ProductUnit } from '@/types/pdv';
-import { getProducts, saveSale, getCustomers, getCustomerDebt, getOpenCashRegister, saveProduct, isAutoPrintEnabled, setAutoPrintEnabled as persistAutoPrintEnabled, findProductConflict, generateProductCode, getMaxDiscountPercent } from '@/lib/store';
+import { getProducts, saveSale, getCustomers, getCustomerDebt, getCustomerCredit, getOpenCashRegister, saveProduct, isAutoPrintEnabled, setAutoPrintEnabled as persistAutoPrintEnabled, findProductConflict, generateProductCode, getMaxDiscountPercent } from '@/lib/store';
 import { clampItemDiscount, computeSaleTotals } from '@/lib/sale-totals';
 import { formatCurrency, paymentMethodLabels } from '@/lib/format';
 import { playSaleSound, playBeepSound } from '@/lib/sounds';
 import { validateFiadoSale } from '@/lib/credit';
+import { describePromotion, isPromotionActive, priceLine } from '@/lib/promotions';
 import { fitPaymentsToTotal, sumPayments } from '@/lib/payments';
 import { toast } from 'sonner';
 import SalesHistory from '@/components/pdv/SalesHistory';
@@ -25,6 +26,18 @@ const paymentMethods: { method: PaymentMethod; label: string; icon: typeof Dolla
 const PAYMENT_SHORTCUTS: Record<string, PaymentMethod> = Object.fromEntries(
   paymentMethods.map(p => [p.shortcut, p.method])
 );
+
+/** Linha do carrinho com o valor recalculado (promoção ativa + desconto manual). */
+function pricedItem(product: Product, quantity: number, discount: number): CartItem {
+  const pricing = priceLine(product, quantity, discount);
+  return {
+    product,
+    quantity,
+    discount,
+    subtotal: pricing.subtotal,
+    ...(pricing.promoDiscount > 0 ? { promoDiscount: pricing.promoDiscount, promoLabel: pricing.promoLabel } : {}),
+  };
+}
 
 export default function PDVPage() {
   const getInitialHideRegisterValues = () => localStorage.getItem('pdv_hide_cash_values') === 'true';
@@ -158,14 +171,11 @@ export default function PDVPage() {
         const existing = prev.find(i => i.product.id === productId);
         if (existing) {
           const newQty = Math.round((existing.quantity + roundedWeight) * 1000) / 1000;
-          const base = newQty * existing.product.price;
           return prev.map(i =>
-            i.product.id === productId
-              ? { ...i, quantity: newQty, subtotal: +(base * (1 - existing.discount / 100)).toFixed(2) }
-              : i
+            i.product.id === productId ? pricedItem(i.product, newQty, i.discount) : i
           );
         }
-        return [...prev, { product, quantity: roundedWeight, discount: 0, subtotal: roundedWeight * product.price }];
+        return [...prev, pricedItem(product, roundedWeight, 0)];
       });
     } else {
       const qty = nextQuantity;
@@ -173,14 +183,11 @@ export default function PDVPage() {
         const existing = prev.find(i => i.product.id === productId);
         if (existing) {
           const newQty = existing.quantity + qty;
-          const base = newQty * existing.product.price;
           return prev.map(i =>
-            i.product.id === productId
-              ? { ...i, quantity: newQty, subtotal: +(base * (1 - existing.discount / 100)).toFixed(2) }
-              : i
+            i.product.id === productId ? pricedItem(i.product, newQty, i.discount) : i
           );
         }
-        return [...prev, { product, quantity: qty, discount: 0, subtotal: qty * product.price }];
+        return [...prev, pricedItem(product, qty, 0)];
       });
     }
 
@@ -210,9 +217,7 @@ export default function PDVPage() {
       return;
     }
     setCart(prev => prev.map(i =>
-      i.product.id === productId
-        ? { ...i, quantity: qty, subtotal: +(qty * i.product.price * (1 - i.discount / 100)).toFixed(2) }
-        : i
+      i.product.id === productId ? pricedItem(i.product, qty, i.discount) : i
     ));
   };
 
@@ -222,9 +227,7 @@ export default function PDVPage() {
       toast.error(`Desconto máximo permitido: ${maxDiscountPercent}%`);
     }
     setCart(prev => prev.map(i =>
-      i.product.id === productId
-        ? { ...i, discount: d, subtotal: +(i.quantity * i.product.price * (1 - d / 100)).toFixed(2) }
-        : i
+      i.product.id === productId ? pricedItem(i.product, i.quantity, d) : i
     ));
   };
 
@@ -260,7 +263,8 @@ export default function PDVPage() {
     }
   };
 
-  const finalizeSale = () => {
+  /** `creditOverride`: o operador já confirmou o aviso de crédito do cliente. */
+  const finalizeSale = (options?: { creditOverride?: boolean }) => {
     if (cart.length === 0 || remaining > 0.01) return;
     if (sumPayments(payments) - total > 0.01) {
       toast.error('O valor pago está maior que o total da venda. Confira os pagamentos.');
@@ -283,7 +287,7 @@ export default function PDVPage() {
     }
 
     // Credit validation for fiado
-    if (hasFiado && selectedCustomer && !creditWarning?.override) {
+    if (hasFiado && selectedCustomer && !options?.creditOverride && !creditWarning?.override) {
       const validation = validateFiadoSale(selectedCustomer, fiadoAmount);
       if (!validation.allowed) {
         setCreditWarning({ reasons: validation.reasons, override: false });
@@ -305,6 +309,7 @@ export default function PDVPage() {
           unitPrice: i.product.price,
           subtotal: i.subtotal,
           ...(i.discount > 0 ? { discount: i.discount } : {}),
+          ...(i.promoDiscount ? { promoDiscount: i.promoDiscount, promoLabel: i.promoLabel } : {}),
           // Custo no momento da venda: o lucro não muda quando o custo do produto mudar.
           unitCost: i.product.cost ?? 0,
         })),
@@ -648,6 +653,9 @@ export default function PDVPage() {
                         Estoque baixo
                       </span>
                     )}
+                    {isPromotionActive(p.promotion) && (
+                      <span className="block text-xs font-semibold text-success mt-0.5">🏷️ {describePromotion(p.promotion, p.unit)}</span>
+                    )}
                   </div>
                   <div className="text-right">
                     <p className="font-bold text-base">{formatCurrency(p.price)}{p.unit === 'kg' ? '/kg' : ''}</p>
@@ -793,6 +801,7 @@ export default function PDVPage() {
                           .filter(c => !customerSearch.trim() || c.name.toLowerCase().includes(customerSearch.toLowerCase()) || c.phone?.includes(customerSearch))
                           .map(c => {
                           const debt = getCustomerDebt(c.id);
+                          const credit = getCustomerCredit(c.id);
                           const limit = c.creditLimit;
                           const isOverLimit = limit != null && limit > 0 && debt >= limit;
                           return (
@@ -812,6 +821,11 @@ export default function PDVPage() {
                                 <span className={`text-xs font-semibold ${isOverLimit ? 'text-destructive' : 'text-warning'}`}>
                                   ⚠ Deve {formatCurrency(debt)}
                                   {limit != null && limit > 0 && ` / Limite: ${formatCurrency(limit)}`}
+                                </span>
+                              )}
+                              {credit.overdueAmount > 0 && (
+                                <span className="block text-xs font-semibold text-destructive">
+                                  Vencido: {formatCurrency(credit.overdueAmount)} há {credit.maxDaysLate} {credit.maxDaysLate === 1 ? 'dia' : 'dias'}
                                 </span>
                               )}
                               {c.notes && <span className="block text-[10px] text-muted-foreground truncate">📝 {c.notes}</span>}
@@ -863,6 +877,11 @@ export default function PDVPage() {
                           <span className="text-success ml-1">(-{item.discount}%)</span>
                         )}
                       </p>
+                      {item.promoDiscount ? (
+                        <p className="text-xs font-semibold text-success">
+                          🏷️ {item.promoLabel} (-{formatCurrency(item.promoDiscount)})
+                        </p>
+                      ) : null}
                     </div>
                     <div className="flex items-center gap-1">
                       <button onClick={() => updateQuantity(item.product.id, item.quantity - 1)} className="w-8 h-8 rounded-lg bg-card border border-border flex items-center justify-center hover:bg-muted active:scale-95 transition-all">
@@ -1002,7 +1021,7 @@ export default function PDVPage() {
               </label>
 
               <button
-                onClick={finalizeSale}
+                onClick={() => finalizeSale()}
                 disabled={cart.length === 0 || remaining > 0.01}
                 className="btn-pdv-primary w-full !text-xl !py-5"
               >
@@ -1030,8 +1049,8 @@ export default function PDVPage() {
                 <AlertTriangle className="w-6 h-6 text-warning" />
               </div>
               <div>
-                <h3 className="text-lg font-bold">Limite Ultrapassado</h3>
-                <p className="text-sm text-muted-foreground">Cliente fora dos limites permitidos</p>
+                <h3 className="text-lg font-bold">Atenção ao fiado</h3>
+                <p className="text-sm text-muted-foreground">Confira antes de vender fiado para este cliente</p>
               </div>
             </div>
             <div className="space-y-2">
@@ -1046,7 +1065,7 @@ export default function PDVPage() {
               <button onClick={() => setCreditWarning(null)} className="flex-1 px-4 py-3 rounded-lg bg-muted text-foreground font-medium hover:bg-muted/80 transition-all">
                 Cancelar
               </button>
-              <button onClick={() => { setCreditWarning({ ...creditWarning, override: true }); setTimeout(finalizeSale, 50); }}
+              <button onClick={() => { setCreditWarning(null); finalizeSale({ creditOverride: true }); }}
                 className="flex-1 px-4 py-3 rounded-lg bg-warning text-warning-foreground font-medium hover:bg-warning/90 transition-all">
                 Permitir Mesmo Assim
               </button>

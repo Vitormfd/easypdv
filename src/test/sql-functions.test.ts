@@ -106,6 +106,9 @@ beforeAll(async () => {
   const phase2 = read("supabase/migrations/20261201_phase2_sale_discounts_costs.sql");
   await db.exec(phase2);
   await db.exec(phase2);
+  const phase3 = read("supabase/migrations/20261202_phase3_credit_promotions.sql");
+  await db.exec(phase3);
+  await db.exec(phase3);
 
   await db.exec(`
     grant usage on schema public to authenticated, anon;
@@ -487,5 +490,68 @@ describe("phase 2: discount, surcharge and cost", () => {
     const item = await db.query<{ unit_cost: string }>("select unit_cost from adjustment_items where adjustment_id = $1", [adjustmentId]);
     expect(item.rows[0].unit_cost).toBe("4.00");
     expect(await stockOf(productId)).toBe(8);
+  });
+});
+
+describe("phase 3: credit due day and promotions", () => {
+  it("stores the promotion discount of each sale item", async () => {
+    const productId = await createProduct(USER_A, 10);
+    const saleId = uuid();
+    await finalize(USER_A, {
+      id: saleId, total: 20, subtotal: 20, paymentMethod: "dinheiro",
+      items: [{ productId, productName: "Refri", quantity: 3, unitPrice: 10, subtotal: 20, unitCost: 4, promoDiscount: 10, promoLabel: "Leve 3 pague 2" }],
+      payments: [{ method: "dinheiro", amount: 20 }],
+    });
+    const item = await db.query<{ promo_discount: string; promo_label: string }>(
+      "select promo_discount, promo_label from sale_items where sale_id = $1", [saleId]);
+    expect(item.rows[0]).toMatchObject({ promo_discount: "10.00", promo_label: "Leve 3 pague 2" });
+    expect(await stockOf(productId)).toBe(7);
+  });
+
+  it("keeps the promotion when a sale is edited", async () => {
+    const productId = await createProduct(USER_A, 10);
+    const saleId = uuid();
+    await finalize(USER_A, {
+      id: saleId, total: 10, paymentMethod: "dinheiro",
+      items: [{ productId, productName: "Refri", quantity: 1, unitPrice: 10, subtotal: 10 }],
+      payments: [{ method: "dinheiro", amount: 10 }],
+    });
+    const adjustmentId = uuid();
+    await rpc(USER_A, "select pdv_adjust_sale($1::jsonb)", [JSON.stringify({
+      id: adjustmentId, saleId, previousTotal: 10, newTotal: 20, difference: 10, reason: "x",
+      items: [{ productId, productName: "Refri", quantity: 3, unitPrice: 10, subtotal: 20, promoDiscount: 10, promoLabel: "Leve 3 pague 2" }],
+      payments: [{ method: "dinheiro", amount: 20 }],
+    })]);
+    const item = await db.query<{ promo_discount: string; promo_label: string }>(
+      "select promo_discount, promo_label from adjustment_items where adjustment_id = $1", [adjustmentId]);
+    expect(item.rows[0]).toMatchObject({ promo_discount: "10.00", promo_label: "Leve 3 pague 2" });
+  });
+
+  it("old payloads store no promotion", async () => {
+    const saleId = uuid();
+    await finalize(USER_A, {
+      id: saleId, total: 8, paymentMethod: "dinheiro",
+      items: [{ productId: "manual_debt", productName: "X", quantity: 1, unitPrice: 8, subtotal: 8 }],
+      payments: [{ method: "dinheiro", amount: 8 }],
+    });
+    const item = await db.query<{ promo_discount: string; promo_label: string | null }>(
+      "select promo_discount, promo_label from sale_items where sale_id = $1", [saleId]);
+    expect(item.rows[0]).toMatchObject({ promo_discount: "0.00", promo_label: null });
+  });
+
+  it("stores the product promotion and the customer due day, checking the day", async () => {
+    const productId = await createProduct(USER_A, 1);
+    const promotion = { type: "buy_pay", buyQuantity: 3, payQuantity: 2, endsOn: "2026-12-31" };
+    await asUser(USER_A, (tx) => tx.query("update products set promotion = $1::jsonb where id = $2", [JSON.stringify(promotion), productId]));
+    const row = await db.query<{ promotion: Record<string, unknown> }>("select promotion from products where id = $1", [productId]);
+    expect(row.rows[0].promotion).toEqual(promotion);
+
+    const customerId = await createCustomer(USER_A);
+    await asUser(USER_A, (tx) => tx.query("update customers set due_day = 15 where id = $1", [customerId]));
+    const customer = await db.query<{ due_day: number }>("select due_day from customers where id = $1", [customerId]);
+    expect(customer.rows[0].due_day).toBe(15);
+
+    await expect(asUser(USER_A, (tx) => tx.query("update customers set due_day = 31 where id = $1", [customerId])))
+      .rejects.toThrow(/customers_due_day_check/);
   });
 });

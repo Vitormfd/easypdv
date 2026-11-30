@@ -3,6 +3,25 @@
 export type PaymentMethod = 'dinheiro' | 'pix' | 'cartao_credito' | 'cartao_debito' | 'fiado';
 export type ProductUnit = 'un' | 'kg' | 'lt';
 
+export type PromotionType = 'price' | 'wholesale' | 'buy_pay';
+
+/**
+ * Promoção do produto (uma por produto):
+ * - price: preço promocional (`price`) no período.
+ * - wholesale: a partir de `minQuantity` unidades, cada uma sai por `price`.
+ * - buy_pay: leve `buyQuantity`, pague `payQuantity`.
+ * Sem datas, vale sem prazo. Datas no formato AAAA-MM-DD, inclusive.
+ */
+export interface Promotion {
+  type: PromotionType;
+  price?: number;
+  minQuantity?: number;
+  buyQuantity?: number;
+  payQuantity?: number;
+  startsOn?: string;
+  endsOn?: string;
+}
+
 export interface Product {
   id: string;
   code: string;
@@ -16,6 +35,7 @@ export interface Product {
   isActive?: boolean;
   status?: 'active' | 'inactive';
   expiryDate?: string;
+  promotion?: Promotion;
   createdAt: string;
 }
 
@@ -24,6 +44,9 @@ export interface CartItem {
   quantity: number;
   discount: number; // percentage 0-100
   subtotal: number;
+  /** Desconto da promoção, em R$ (antes do desconto manual). */
+  promoDiscount?: number;
+  promoLabel?: string;
 }
 
 export interface PaymentEntry {
@@ -42,6 +65,10 @@ export interface SaleItem {
   discount?: number;
   /** Custo unitário do produto no momento da venda (para o lucro não mudar quando o custo muda). */
   unitCost?: number;
+  /** Desconto da promoção, em R$. subtotal = (quantidade × preço - promoDiscount) × (1 - discount%). */
+  promoDiscount?: number;
+  /** Nome da promoção aplicada (ex.: "Leve 3 pague 2"). */
+  promoLabel?: string;
 }
 
 export interface Sale {
@@ -81,6 +108,8 @@ export interface Customer {
   notes?: string;
   creditLimit?: number;
   monthlyLimit?: number;
+  /** Dia de vencimento do crediário (1 a 28). Sem valor, usa o padrão da loja. */
+  dueDay?: number;
   status: CustomerStatus;
   createdAt: string;
 }

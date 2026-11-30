@@ -22,6 +22,7 @@ import type {
   StockMovementOrigin,
 } from '@/types/pdv'
 import { fromRemoteProductId, toRemoteProductId } from './sales'
+import { normalizePromotion, parsePromotion } from '@/lib/promotions'
 
 const PAGE_SIZE = 1000
 /**
@@ -90,6 +91,8 @@ function mapItems(rows: any[] | null | undefined): Sale['items'] {
     subtotal: num(i.subtotal),
     ...(i.discount != null && num(i.discount) > 0 ? { discount: num(i.discount) } : {}),
     ...(i.unit_cost != null ? { unitCost: num(i.unit_cost) } : {}),
+    ...(num(i.promo_discount) > 0 ? { promoDiscount: num(i.promo_discount) } : {}),
+    ...(i.promo_label ? { promoLabel: i.promo_label } : {}),
   }))
 }
 
@@ -144,6 +147,7 @@ function mapProductRow(p: any): Product {
     isActive,
     status: isActive ? 'active' : 'inactive',
     expiryDate: p.expiry_date ?? undefined,
+    ...(parsePromotion(p.promotion) ? { promotion: parsePromotion(p.promotion) } : {}),
     createdAt: p.created_at,
   }
 }
@@ -158,6 +162,7 @@ function mapCustomerRow(c: any): Customer {
     notes: c.notes ?? undefined,
     creditLimit: c.credit_limit ? num(c.credit_limit) : undefined,
     monthlyLimit: c.monthly_limit ? num(c.monthly_limit) : undefined,
+    ...(c.due_day != null ? { dueDay: num(c.due_day) } : {}),
     status: c.status === 'blocked' ? 'blocked' : 'active',
     createdAt: c.created_at,
   }
@@ -205,6 +210,7 @@ function productRow(p: Product, userId: string, stock: number) {
     is_active: isActive,
     status: isActive ? 'active' : 'inactive',
     expiry_date: p.expiryDate || null,
+    promotion: p.promotion ? normalizePromotion(p.promotion) : null,
     created_at: p.createdAt || new Date().toISOString(),
   }
 }
@@ -219,6 +225,7 @@ function productUpdateRow(updates: Partial<Product>) {
   if (updates.unit) row.unit = updates.unit
   if (updates.minStock !== undefined) row.min_stock = updates.minStock
   if ('expiryDate' in updates) row.expiry_date = updates.expiryDate || null
+  if ('promotion' in updates) row.promotion = updates.promotion ? normalizePromotion(updates.promotion) : null
   if (updates.isActive !== undefined) {
     row.is_active = updates.isActive
     row.status = updates.isActive ? 'active' : 'inactive'
@@ -240,6 +247,7 @@ function customerRow(c: Customer, userId: string) {
     notes: c.notes || null,
     credit_limit: c.creditLimit ?? null,
     monthly_limit: c.monthlyLimit ?? null,
+    due_day: c.dueDay ?? null,
     status: c.status || 'active',
     created_at: c.createdAt || new Date().toISOString(),
   }
@@ -254,6 +262,7 @@ function customerUpdateRow(updates: Partial<Customer>) {
   if ('notes' in updates) row.notes = updates.notes || null
   if ('creditLimit' in updates) row.credit_limit = updates.creditLimit ?? null
   if ('monthlyLimit' in updates) row.monthly_limit = updates.monthlyLimit ?? null
+  if ('dueDay' in updates) row.due_day = updates.dueDay ?? null
   if (updates.status) row.status = updates.status
   return row
 }
@@ -287,6 +296,8 @@ function saleItemsPayload(items: Sale['items']) {
     subtotal: item.subtotal,
     discount: item.discount ?? 0,
     unitCost: item.unitCost ?? null,
+    promoDiscount: item.promoDiscount ?? 0,
+    promoLabel: item.promoLabel ?? null,
   }))
 }
 
@@ -466,7 +477,7 @@ const SALE_SELECT = `
   id, total, payment_method, customer_id, customer_name, created_at, updated_at,
   fiado_amount, status, cancelled_at, cancel_reason, is_debt_payment,
   subtotal, discount_amount, surcharge_amount,
-  sale_items(product_id, product_name, quantity, unit_price, subtotal, discount, unit_cost),
+  sale_items(product_id, product_name, quantity, unit_price, subtotal, discount, unit_cost, promo_discount, promo_label),
   sale_payments(method, amount)
 `
 
@@ -492,7 +503,7 @@ export async function fetchAllProducts(userId: string): Promise<Product[]> {
   const rows = await fetchAllPages<any>((from, to) =>
     supabase
       .from('products')
-      .select('id, code, barcode, name, price, cost, stock, unit, min_stock, is_active, status, expiry_date, created_at')
+      .select('id, code, barcode, name, price, cost, stock, unit, min_stock, is_active, status, expiry_date, promotion, created_at')
       .eq('user_id', userId)
       .order('id', { ascending: true })
       .range(from, to),
@@ -504,7 +515,7 @@ export async function fetchAllCustomers(userId: string): Promise<Customer[]> {
   const rows = await fetchAllPages<any>((from, to) =>
     supabase
       .from('customers')
-      .select('id, name, phone, address, cpf, notes, credit_limit, monthly_limit, status, created_at')
+      .select('id, name, phone, address, cpf, notes, credit_limit, monthly_limit, due_day, status, created_at')
       .eq('user_id', userId)
       .order('id', { ascending: true })
       .range(from, to),
@@ -539,7 +550,7 @@ export async function fetchAdjustmentsInsertedSince(userId: string, cursor: stri
       .from('sale_adjustments')
       .select(`
         id, sale_id, previous_total, new_total, difference, reason, created_at, inserted_at,
-        adjustment_items(product_id, product_name, quantity, unit_price, subtotal, discount, unit_cost),
+        adjustment_items(product_id, product_name, quantity, unit_price, subtotal, discount, unit_cost, promo_discount, promo_label),
         adjustment_payments(method, amount)
       `)
       .eq('user_id', userId)

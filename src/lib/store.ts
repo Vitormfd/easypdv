@@ -22,6 +22,15 @@ import {
 } from './outbox';
 import { getDebtSnapshot, getLocalOnly, isLocalOnly, removeLocalOnly } from './sync-state';
 import type { ReportHelpers } from './reports';
+import {
+  buildCreditStatement,
+  clampDueDay,
+  DEFAULT_CREDIT_RULES,
+  MAX_LATE_FEE_PERCENT,
+  type CreditEntry,
+  type CreditRules,
+  type CreditSummary,
+} from './credit-statement';
 
 // Inicializa sync em background
 initializeSync();
@@ -777,13 +786,18 @@ export function discardLocalOnlyRecords() {
 
 // ---- Dívida dos clientes ----
 
-/** Dívida calculada só com os dados deste computador. */
-export function computeLocalCustomerDebt(customerId: string): number {
+/** Compras no fiado menos pagamentos, só com os dados deste computador (pode ser negativo). */
+function computeLocalCustomerBalance(customerId: string): number {
   const sales = getSales().filter(s => s.customerId === customerId && !s.isDebtPayment);
   const totalFiado = sales.reduce((acc, s) => acc + getEffectiveFiadoAmount(s), 0);
   const payments = getDebtPayments().filter(p => p.customerId === customerId);
   const totalPayments = payments.reduce((acc, p) => acc + p.amount, 0);
-  return Math.max(0, +(totalFiado - totalPayments).toFixed(2));
+  return round2(totalFiado - totalPayments);
+}
+
+/** Dívida calculada só com os dados deste computador (sem multa e juros). */
+export function computeLocalCustomerDebt(customerId: string): number {
+  return Math.max(0, computeLocalCustomerBalance(customerId));
 }
 
 let debtOverlayCache: { parts: unknown[]; deltas: Record<string, number> } | null = null;
@@ -833,11 +847,111 @@ function getDebtOverlay(fetchedFrom: number): Record<string, number> {
  * de todos os computadores) somada ao que este computador ainda não enviou.
  * Sem cálculo do servidor, usa só os dados locais.
  */
-export function getCustomerDebt(customerId: string): number {
+function getCustomerBalance(customerId: string): number {
   const snapshot = getDebtSnapshot();
-  if (!snapshot) return computeLocalCustomerDebt(customerId);
+  if (!snapshot) return computeLocalCustomerBalance(customerId);
   const overlay = getDebtOverlay(snapshot.fetchedFrom);
-  return Math.max(0, round2((snapshot.debts[customerId] ?? 0) + (overlay[customerId] ?? 0)));
+  return round2((snapshot.debts[customerId] ?? 0) + (overlay[customerId] ?? 0));
+}
+
+/**
+ * Total que o cliente deve hoje: compras no fiado menos pagamentos, mais a
+ * multa e os juros de atraso do crediário (quando ligados).
+ */
+export function getCustomerDebt(customerId: string): number {
+  const accrued = getCustomerCredit(customerId).accruedCharges;
+  return Math.max(0, round2(getCustomerBalance(customerId) + accrued));
+}
+
+// ---- Crediário (vencimento, multa e juros) ----
+
+const CREDIT_RULES_KEY = 'pdv_credit_rules';
+
+function cleanCreditRules(input: Partial<CreditRules>): CreditRules {
+  return {
+    dueDay: clampDueDay(input.dueDay),
+    lateFeePercent: Math.min(MAX_LATE_FEE_PERCENT, Math.max(0, Number(input.lateFeePercent) || 0)),
+    monthlyInterestPercent: Math.min(100, Math.max(0, Number(input.monthlyInterestPercent) || 0)),
+    ...(typeof input.startDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(input.startDate) ? { startDate: input.startDate } : {}),
+  };
+}
+
+/** Regras do crediário da loja. O dia de vencimento pode mudar por cliente. */
+export function getCreditRules(): CreditRules {
+  try {
+    const raw = storage.getItem(CREDIT_RULES_KEY);
+    return raw ? cleanCreditRules(JSON.parse(raw)) : { ...DEFAULT_CREDIT_RULES };
+  } catch {
+    return { ...DEFAULT_CREDIT_RULES };
+  }
+}
+
+export function setCreditRules(rules: CreditRules) {
+  storage.setItem(CREDIT_RULES_KEY, JSON.stringify(cleanCreditRules(rules)));
+  creditCache = null;
+  emitDataUpdated(CREDIT_RULES_KEY);
+}
+
+function localDayKey(date = new Date()): string {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+}
+
+let creditCache: {
+  parts: unknown[];
+  entries: Map<string, { charges: CreditEntry[]; payments: CreditEntry[] }>;
+  summaries: Map<string, CreditSummary>;
+} | null = null;
+
+function getCreditCache() {
+  const parts: unknown[] = [
+    localDayKey(),
+    storage.getItem(CREDIT_RULES_KEY),
+    storage.getItem('pdv_sales'),
+    storage.getItem('pdv_debt_payments'),
+    storage.getItem('pdv_sale_adjustments'),
+    storage.getItem('pdv_customers'),
+  ];
+  if (creditCache && creditCache.parts.every((part, i) => part === parts[i])) return creditCache;
+
+  const entries = new Map<string, { charges: CreditEntry[]; payments: CreditEntry[] }>();
+  const entryFor = (customerId: string) => {
+    let entry = entries.get(customerId);
+    if (!entry) {
+      entry = { charges: [], payments: [] };
+      entries.set(customerId, entry);
+    }
+    return entry;
+  };
+  for (const sale of getSales()) {
+    if (!sale.customerId || sale.isDebtPayment) continue;
+    const amount = getEffectiveFiadoAmount(sale);
+    if (amount > 0) entryFor(sale.customerId).charges.push({ date: sale.createdAt, amount });
+  }
+  for (const payment of getDebtPayments()) {
+    entryFor(payment.customerId).payments.push({ date: payment.createdAt, amount: payment.amount });
+  }
+
+  creditCache = { parts, entries, summaries: new Map() };
+  return creditCache;
+}
+
+/** Dia de vencimento do cliente (o dele, ou o padrão da loja). */
+export function getCustomerDueDay(customer: Pick<Customer, 'dueDay'> | undefined, rules = getCreditRules()): number {
+  return clampDueDay(customer?.dueDay, rules.dueDay);
+}
+
+/** Faturas do cliente, com vencimento, multa e juros calculados até hoje. */
+export function getCustomerCredit(customerId: string): CreditSummary {
+  const cache = getCreditCache();
+  const cached = cache.summaries.get(customerId);
+  if (cached) return cached;
+  const rules = getCreditRules();
+  const customer = get<Customer>('pdv_customers').find(c => c.id === customerId);
+  const entry = cache.entries.get(customerId) ?? { charges: [], payments: [] };
+  const summary = buildCreditStatement(entry.charges, entry.payments, { ...rules, dueDay: getCustomerDueDay(customer, rules) });
+  cache.summaries.set(customerId, summary);
+  return summary;
 }
 
 export function getSalesByDateRange(start: Date, end: Date): Sale[] {

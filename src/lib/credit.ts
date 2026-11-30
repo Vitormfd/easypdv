@@ -1,5 +1,5 @@
 import type { Customer } from '@/types/pdv';
-import { getSales, getCustomerDebt } from './store';
+import { getSales, getCustomerDebt, getCustomerCredit } from './store';
 
 /** Get total fiado purchases for a customer in the current month */
 export function getMonthlyFiadoTotal(customerId: string): number {
@@ -36,6 +36,12 @@ export function validateFiadoSale(customer: Customer, fiadoAmount: number): Cred
 
   if (customer.status === 'blocked') {
     reasons.push('Cliente está bloqueado');
+  }
+
+  const credit = getCustomerCredit(customer.id);
+  if (credit.overdueAmount > 0) {
+    const days = credit.maxDaysLate;
+    reasons.push(`Cliente com ${formatBRL(credit.overdueAmount)} vencido há ${days} ${days === 1 ? 'dia' : 'dias'}`);
   }
 
   const creditLimit = customer.creditLimit ?? null;

@@ -4,6 +4,7 @@ import { Switch } from '@/components/ui/switch';
 import { Link } from 'react-router-dom';
 import { themes, getStoredThemeId, applyTheme } from '@/lib/themes';
 import { isSoundEnabled, setSoundEnabled } from '@/lib/sounds';
+import { CreditRulesCard } from '@/components/config/CreditRulesCard';
 import { getSystemName, setSystemName, isAutoPrintEnabled, setAutoPrintEnabled, isBackupOnCloseEnabled, setBackupOnCloseEnabled, getMaxDiscountPercent, setMaxDiscountPercent } from '@/lib/store';
 export default function ConfiguracoesPage() {
   const [activeTheme, setActiveTheme] = useState(getStoredThemeId());
@@ -95,6 +96,8 @@ export default function ConfiguracoesPage() {
           </div>
         </div>
       </div>
+
+      <CreditRulesCard />
 
       {/* Som */}
       <div className="card-pdv p-5">
